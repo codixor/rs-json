@@ -247,10 +247,10 @@ impl<'d, 'a> Iterator for ObjectIter<'d, 'a> {
 #[cfg(feature = "serde")]
 impl Value<'_, '_> {
     /// Materialize this subtree as an owned Serde JSON value.
-    /// Duplicate object keys keep their last value, as in `serde_json`.
+    /// Duplicate object keys keep their last value.
     ///
     /// # Errors
-    /// Returns a codec error for numbers outside `serde_json`'s enabled range.
+    /// Returns a codec error for a number outside the `f64` range.
     ///
     /// # Panics
     /// Only if the validated tape contains inconsistent node or child counts.
@@ -278,7 +278,7 @@ impl Value<'_, '_> {
                         .collect(),
                 ),
                 NodeTag::Obj => {
-                    let mut map = serde_json::Map::new();
+                    let mut map = crate::JsonMap::new();
                     for (key, _) in value.entries().expect("object node") {
                         map.insert(
                             key.as_str().into_owned(),
@@ -295,10 +295,15 @@ impl Value<'_, '_> {
                 NodeTag::Num => {
                     let raw = value.raw();
                     // The tape already validated the number and its limits.
-                    let number = serde_json::from_str(raw).map_err(|error| {
-                        let relative = error.column().saturating_sub(1).min(raw.len());
-                        let pos =
-                            crate::Pos::resolve(value.doc.src, u64::from(node.a) + relative as u64);
+                    let number = crate::from_str::<crate::JsonNumber>(raw).map_err(|error| {
+                        let relative = error
+                            .position()
+                            .map_or(raw.len(), |(_, column)| column)
+                            .min(raw.len());
+                        let pos = crate::Pos::resolve(
+                            value.doc.src,
+                            u64::from(node.a) + relative.saturating_sub(1) as u64,
+                        );
                         crate::JsonSerdeError::Deserialize {
                             category: crate::JsonSerdeCategory::Data,
                             line: pos.line as usize,

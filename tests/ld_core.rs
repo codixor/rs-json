@@ -67,7 +67,7 @@ fn json_ld_document_supports_nested_objects_and_arrays() {
 
 #[test]
 fn json_ld_document_accepts_raw_value_escape_hatches() {
-    let aggregate_rating = serde_json::json!({
+    let aggregate_rating = rs_json::json!({
         "@type": "AggregateRating",
         "ratingValue": "4.8",
         "reviewCount": 27

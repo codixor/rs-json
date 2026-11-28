@@ -132,13 +132,19 @@ fn pieces(mut raw: &str) -> impl Iterator<Item = (&str, Option<char>)> {
 /// Expand escapes in a validated raw string body.
 pub fn unescape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
+    unescape_into(raw, &mut out);
+    out
+}
+
+/// Append the expansion of a validated raw string body to `out`.
+pub fn unescape_into(raw: &str, out: &mut String) {
+    out.reserve(raw.len());
     for (plain, escaped) in pieces(raw) {
         out.push_str(plain);
         if let Some(ch) = escaped {
             out.push(ch);
         }
     }
-    out
 }
 
 /// Compare a validated escaped body with plain text without allocating.

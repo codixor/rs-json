@@ -1,4 +1,4 @@
-//! Differentially check byte, string and reader parsing against serde_json.
+//! Differentially check byte, string, reader and native Serde parsing against serde_json.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use rs_json::{
@@ -32,8 +32,15 @@ fuzz_target!(|data: &[u8]| {
         }
     };
     assert_eq!(accepted, bytes.is_ok());
+    let typed = rs_json::from_slice::<rs_json::JsonValue>(data);
     match serde_json::from_slice::<serde_json::Value>(data) {
-        Ok(expected) => assert_eq!(bytes.unwrap().root().to_serde().unwrap(), expected),
+        Ok(expected) => {
+            let expected = serde_json::to_string(&expected).unwrap();
+            let dom = bytes.unwrap().root().to_serde().unwrap();
+            assert_eq!(rs_json::to_string(&dom).unwrap(), expected);
+            // The native typed decoder and encoder match serde_json byte for byte.
+            assert_eq!(rs_json::to_string(&typed.unwrap()).unwrap(), expected);
+        }
         Err(err) => {
             // A DOM number can preserve a spelling outside f64's range.
             // Serde's independent default nesting limit is also lower.
@@ -42,6 +49,7 @@ fuzz_target!(|data: &[u8]| {
                 && !msg.starts_with("recursion limit exceeded")
             {
                 assert!(bytes.is_err(), "{err}");
+                assert!(typed.is_err(), "{err}");
             }
         }
     }

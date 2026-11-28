@@ -78,6 +78,27 @@ fn json_test_suite() {
                 }
             }
         }
+        #[cfg(feature = "serde")]
+        {
+            // The typed decoder shares the lexer and grammar. It also rejects
+            // a number outside f64's range, which the DOM keeps as text.
+            let typed = rs_json::from_slice::<rs_json::JsonValue>(&bytes);
+            match &typed {
+                Ok(value) => {
+                    assert!(expected, "{name}: typed decode accepted");
+                    let text = rs_json::to_vec(value).unwrap();
+                    assert_eq!(
+                        rs_json::from_slice::<rs_json::JsonValue>(&text)
+                            .as_ref()
+                            .ok(),
+                        Some(value),
+                        "{name}"
+                    );
+                }
+                Err(error) if error.detail() == Some("number out of range") => {}
+                Err(error) => assert!(!expected, "{name}: typed decode rejected: {error}"),
+            }
+        }
         seen += 1;
     }
     assert_eq!(seen, 318, "incomplete or different JSONTestSuite revision");

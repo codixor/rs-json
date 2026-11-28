@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7756dfd08f5a38ad12e0dd8771e108270d0b9cca858a6d5c572c634381ba2322 # shrinks to f = 0.0, g = 4.7385353e22
+cc 4a9dc248b76af60976164d24cb1a7ecf4e4e770734c37b1202a903605678d159 # shrinks to value = Array [Number(-1.0237394048517473e+176)]
+cc ff46278c6cc8dd0f0d7cdb12d9e5908b638c305be7fec8428d36acc04690f964 # shrinks to value = Array [Null, Array [Number(-100000000000000000), Null, String(" ®00Aa𑙠Aa0𐣴 \u{d00}\u{a81}0¡A 𐄷A #🌀0#0\"ପ#AA")], String("0 ꒐00®a𞹴𞹑#Σ\u{dd6}𚿵೦   🌀០a#"), Object {"A𓑠ఎ\\A𝌀\\a🪀A 00𐁐0𑦪": Number(-1.533938726010287e+30), "ⷐⶨ aA": Bool(false)}, Bool(false)], cut = 4251754396980596372, byte = 144
+cc 21345efd321632d7eadf4453ac5453e1747378643fe14e2e47808812a1b9b2df # shrinks to f = 0.0, g = 8.951108e-6
+cc 174c222bb061374567712971d9dc5a2e73a4352ef3a212995146fac77da32e54 # shrinks to value = Array [String("a0  𞸴#𞠀 a0𑶓𐣴Aલ𞱱ကAA"), Number(-1000000000000000000), Number(1000000000000000000), Array [String("𐬹®\u{cca}ౠ𝒥𐕼 ￼"), Number(1.245822682476231e+233), Number(-3.2831951905722116e+31), Number(100000000000000000), Number(-2.7434041705021173e-9), String("00\\ ")]], cut = 8265642564950469719, byte = 144
+cc fc87a6b57cb47d54cf44cb8f1eb85b152e4b1d50bcdf2944fe66023112a90e1a # shrinks to value = Array [Number(230.35830688476562)]

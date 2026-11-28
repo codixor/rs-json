@@ -98,13 +98,9 @@ fn numeric_range_is_a_data_error_in_original_source_coordinates() {
         assert_eq!(error.position(), Some((2, byte_column)));
     }
     let reader_error = from_reader::<JsonValue, _>(input.as_bytes()).unwrap_err();
-    let backend = serde_json::from_reader::<_, JsonValue>(input.as_bytes()).unwrap_err();
     assert_eq!(FormatError::category(&reader_error), Category::Data);
     assert_eq!(reader_error.detail(), Some("number out of range"));
-    assert_eq!(
-        reader_error.position(),
-        Some((backend.line(), backend.column()))
-    );
+    assert_eq!(reader_error.position(), Some((2, byte_column)));
     let too_large = "340282366920938463463374607431768211456";
     assert_eq!(
         FormatError::category(&from_str::<u128>(too_large).unwrap_err()),
@@ -314,7 +310,7 @@ fn detail_never_quotes_the_input() {
     assert_redacted(&variant);
     assert_eq!(variant.detail(), Some("unknown variant"));
 
-    let value = from_value::<Args>(serde_json::json!({"token": 1})).unwrap_err();
+    let value = from_value::<Args>(rs_json::json!({"token": 1})).unwrap_err();
     assert_eq!(
         value.detail(),
         Some("invalid type: an integer, expected a string")
@@ -470,7 +466,7 @@ fn encoders_accept_unsized_values() {
     let names: &[&str] = &["a", "b"];
     assert_eq!(to_string(names).unwrap(), r#"["a","b"]"#);
     assert_eq!(to_vec("x").unwrap(), br#""x""#);
-    assert_eq!(to_value(names).unwrap(), serde_json::json!(["a", "b"]));
+    assert_eq!(to_value(names).unwrap(), rs_json::json!(["a", "b"]));
     let mut out = Vec::new();
     rs_json::to_writer(&mut out, names).unwrap();
     rs_json::to_writer_pretty(&mut out, "y").unwrap();

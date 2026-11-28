@@ -1,11 +1,11 @@
-use serde_json::Map;
+use crate::JsonMap as Map;
 
 use crate::JsonValue;
 
 const DEFAULT_OBJECT_CAPACITY: usize = 8;
 const DEFAULT_ARRAY_CAPACITY: usize = 4;
 
-/// Owned JSON-LD object builder backed by `serde_json::Map<String, Value>`.
+/// Owned JSON-LD object builder backed by a sorted `JsonMap`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JsonLdObject {
     inner: Map<String, JsonValue>,
@@ -28,7 +28,10 @@ impl JsonLdObject {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            inner: Map::with_capacity(capacity),
+            inner: {
+                let _ = capacity;
+                Map::new()
+            },
         }
     }
 

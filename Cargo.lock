@@ -801,10 +801,11 @@ dependencies = [
 
 [[package]]
 name = "rs-json"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bufjson",
  "criterion",
+ "itoa",
  "memchr",
  "pretty_assertions",
  "proptest",
@@ -819,6 +820,7 @@ dependencies = [
  "stats_alloc",
  "thiserror",
  "wide",
+ "zmij",
 ]
 
 [[package]]

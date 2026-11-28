@@ -254,6 +254,17 @@ impl<L: Lexer> PullParser<L> {
         self.lexer
     }
 
+    #[cfg(feature = "serde")]
+    pub(crate) fn lexer(&self) -> &L {
+        &self.lexer
+    }
+
+    /// The innermost open container, if any.
+    #[cfg(feature = "serde")]
+    pub(crate) fn open_frame(&self) -> Option<crate::stack::Frame> {
+        self.grammar.stack.top()
+    }
+
     /// Raw bytes of the last key, string or number event.
     pub fn content(&self) -> &[u8] {
         self.lexer.content()

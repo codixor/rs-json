@@ -166,7 +166,7 @@ fn canonical_json_value(value: &JsonValue) -> JsonValue {
             let mut entries: Vec<_> = map.iter().collect();
             entries.sort_by_key(|(key, _)| *key);
 
-            let mut sorted = serde_json::Map::with_capacity(entries.len());
+            let mut sorted = crate::JsonMap::new();
             for (key, value) in entries {
                 sorted.insert(key.clone(), canonical_json_value(value));
             }

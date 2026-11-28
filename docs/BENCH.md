@@ -464,3 +464,39 @@ A follow-up tried bypassing token checks when the entire remaining slice
 fit both bounds. Twitter and Canada remained slower and the CITM estimate
 changed by about one percentage point. The release retains the implementation
 measured in the tables. [Measured source and harness](https://github.com/codixor/rs-json/tree/0b51c90edb50f5d4adf41661e05242fd481a4477)
+
+## 0.6 native Serde codec
+
+`benches/serde_codec.rs` compares the native codec with `serde_json` 1.0.154
+(`float_roundtrip`) on the same bytes. The document is a page of lease-like
+records with strings, integers, a float, a bool, a string list, a string map
+and an optional integer. The bench asserts both libraries encode it to
+identical bytes before timing. Criterion point estimates on a 4-vCPU Intel
+Xeon @ 2.10 GHz cloud container, Rust 1.100.0, default target, 1 s warm-up and
+3 s measurement.
+
+| Records | Operation | serde_json | rs-json 0.6 | rs-json / serde_json |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | encode typed | 233 ns | 229 ns | 0.98 |
+| 1 | encode `Value` | 291 ns | 283 ns | 0.97 |
+| 1 | decode typed | 445 ns | 1.02 µs | 2.3 |
+| 1 | decode `Value` | 808 ns | 1.45 µs | 1.8 |
+| 100 | encode typed | 21.2 µs | 18.8 µs | 0.89 |
+| 100 | encode `Value` | 25.5 µs | 25.7 µs | 1.01 |
+| 100 | decode typed | 48.0 µs | 98.2 µs | 2.0 |
+| 100 | decode `Value` | 101 µs | 148 µs | 1.5 |
+| 5000 | encode typed | 1.03 ms | 0.98 ms | 0.95 |
+| 5000 | encode `Value` | 1.28 ms | 1.26 ms | 0.98 |
+| 5000 | decode typed | 4.33 ms | 7.25 ms | 1.7 |
+| 5000 | decode `Value` | 8.14 ms | 10.6 ms | 1.3 |
+| 1 | decode borrowed `&str` struct | 50 ns | 169 ns | 3.4 |
+
+Encoding is level with `serde_json`. Decoding runs on the general pull parser,
+which checks every limit per token and handles commas and colons as separate
+tokens, so it costs about 0.5–1 µs more per small request body. Profiles show
+the time in `SliceLexer::next_token_bounded` and `Grammar::next`, which is
+where a later release can win it back.
+
+```sh
+cargo bench --features serde --bench serde_codec -- --warm-up-time 1 --measurement-time 3 --noplot
+```

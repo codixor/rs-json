@@ -1,13 +1,13 @@
 # rs-json
 
 Parse JSON into a borrowed document, read a stream one event at a time, or
-decode into a Rust type with Serde. Version 0.5.0 requires Rust 1.100 or newer.
-[crates.io](https://crates.io/crates/rs-json/0.5.0) · [API reference](https://docs.rs/rs-json/0.5.0/rs_json/)
+decode into a Rust type with Serde. Version 0.6.0 requires Rust 1.100 or newer.
+[crates.io](https://crates.io/crates/rs-json/0.6.0) · [API reference](https://docs.rs/rs-json/0.6.0/rs_json/)
 
 ## Quick start
 
 ```sh
-cargo add rs-json@0.5.0
+cargo add rs-json@0.6.0
 ```
 
 ```rust
@@ -42,9 +42,9 @@ Their convenience counterparts use `Limits::default()`.
 | `max_expansion` | 32 Mi units | JSON has no expansion constructs. Escapes decode to the same or fewer bytes, so every document costs zero units. |
 
 The native parser can use larger custom limits. Its tape stores 32-bit offsets
-and individual token spans use 32-bit lengths. The typed text decoder uses
-serde_json with an inclusive hard ceiling of 128 open containers to bound its
-call stack. A request for a larger typed depth still reports `Category::Limit`
+and individual token spans use 32-bit lengths. The typed text decoder
+runs on rs-json's own pull parser with an inclusive hard ceiling of 128 open
+containers to bound its call stack. A request for a larger typed depth still reports `Category::Limit`
 at the 129th opener. A `from_value` conversion starts with an already-owned
 value and has no encoded input to measure. The file helper takes a snapshot
 before parsing. Use `FileDocument::document_with_limits` on that snapshot,
@@ -101,7 +101,7 @@ fn main() -> Result<(), rs_json::Error> {
 | `mmap` | Enables [Codixor's rs-mmap](https://crates.io/crates/rs-mmap). On Unix and Windows, large ordinary files use anonymous mapped snapshots. `unsafe map_immutable_file` provides zero-copy input when the caller guarantees immutability. |
 | `ndjson` | `lines` and `for_each_document` for newline-delimited records. |
 | `pointer` | `stream::pointer::PointerSet::compile` and `.select` for streaming RFC 6901 matches. |
-| `serde` | Typed encoding and decoding through `serde_json`, plus `Value::to_serde` for converting a native tape value. |
+| `serde` | Native Serde encoder and decoder on rs-json's own parser and writer, with `JsonValue`, `JsonMap`, `JsonNumber`, `json!`, `RawValue` and `StreamDeserializer`, plus `Value::to_serde` for converting a native tape value. No `serde_json` dependency. |
 | `ld` | The 0.1 JSON-LD document, array, object and Google profile builders. Enables `serde`. |
 | `legacy` | Import `rs_json::legacy::parse` to keep 0.1 indexing, raw string bodies and missing-value behavior during migration. |
 
@@ -114,8 +114,8 @@ Use `FormatError` for format-independent handling of native, typed and legacy
 errors. It exposes a `Category` and the known coordinates in a `Position`.
 Errors discard source text and custom Serde and I/O messages before callers
 can format or traverse them. Native failures and typed limit failures carry
-byte offsets and one-based byte columns. Typed backend failures retain the
-backend's known line and column. A numeric range error is classified as `Data`.
+byte offsets and one-based byte columns. Typed decode failures carry the
+line and column of the byte that failed. A numeric range error is classified as `Data`.
 DOM-to-Serde conversion reports locations in the original document. An unavailable coordinate is `None`.
 
 ```rust
@@ -138,7 +138,7 @@ now match `Serialize { category, .. }`. The legacy extract accessors return `Non
 For the typed example below, enable the codec and Serde's derive macros.
 
 ```sh
-cargo add rs-json@0.5.0 --features serde
+cargo add rs-json@0.6.0 --features serde
 cargo add serde@1 --features derive
 ```
 
@@ -171,7 +171,69 @@ an error without detail. The encoders (`to_vec`, `to_string`,
 `to_writer`, `to_value` and the pretty forms) now accept unsized values such
 as `&[T]` and `&str`.
 
+## Native Serde codec
+
+Since 0.6 the `serde` feature is a complete Serde codec of its own and no
+longer depends on `serde_json`. It covers what a service usually takes from
+`serde_json`:
+
+| `serde_json` | rs-json 0.6 |
+| --- | --- |
+| `Value`, `Map`, `Number` | `JsonValue`, `JsonMap`, `JsonNumber` (same methods, indexing, `pointer`, `take`, `From` impls) |
+| `json!` | `rs_json::json!` |
+| `&RawValue` (borrowed) | `rs_json::RawValue<'a>` with `#[serde(borrow)]` |
+| `Box<RawValue>` (owned) | `rs_json::RawValueBuf` (also decodes from a reader or a `JsonValue`) |
+| `Deserializer::from_slice(..).end()`, `.into_iter()` | `rs_json::Deserializer`, `StreamDeserializer` |
+| `from_slice`, `from_str`, `from_reader`, `from_value`, `to_*` | same names |
+
+Encoded output is byte for byte what `serde_json` writes, including float
+text (both use `zmij`), string escapes, pretty indentation and sorted map
+keys, so hashes and signatures over encoded JSON do not change. A
+differential fuzz of 1.5 million generated documents and 40 million floats
+found no difference in encoded output or accepted input, apart from these
+deliberate ones:
+
+- invalid UTF-8 is rejected everywhere, also inside ignored fields;
+- a `StreamDeserializer` stops after its first error;
+- error text never quotes the input, a key, a value or a custom message;
+- nesting stops at 128 levels (`serde_json` stops at 127), also inside
+  skipped fields;
+- error columns can differ by a byte or two from `serde_json`'s.
+
+Not yet covered: a `Deserializer` over a reader, decoding several values
+from one `Deserializer` without `into_iter`, `StreamDeserializer::byte_offset`,
+and `serde_json::Map`'s `with_capacity` and `map::Entry` (`JsonMap` is a
+`BTreeMap`).
+
+```rust
+use rs_json::{JsonValue, RawValue, json};
+
+let doc = json!({"mount": "kv", "ttl": 3600, "tags": ["a", "b"]});
+assert_eq!(doc["ttl"], 3600);
+assert_eq!(rs_json::to_string(&doc).unwrap(), r#"{"mount":"kv","tags":["a","b"],"ttl":3600}"#);
+
+#[derive(serde::Deserialize)]
+struct Envelope<'a> {
+    #[serde(borrow)]
+    data: RawValue<'a>,
+}
+let env: Envelope = rs_json::from_str(r#"{"data": {"k": [1, 2]}}"#).unwrap();
+assert_eq!(env.data.get(), r#"{"k": [1, 2]}"#);
+
+let mut de = rs_json::Deserializer::from_str("[1] ");
+let value: JsonValue = serde::Deserialize::deserialize(&mut de).unwrap();
+de.end().unwrap();
+assert_eq!(value, json!([1]));
+```
+
+Moving from 0.5: `JsonValue`, `JsonMap` and `JsonNumber` are now rs-json types
+instead of `serde_json` aliases, and `JsonSerdeCategory` is rs-json's own enum
+with the same `Io`, `Syntax`, `Data` and `Eof` variants.
+
 ## Benchmarks
+
+The [0.6 Serde codec results](https://github.com/codixor/rs-json/blob/v0.6.0/docs/BENCH.md#06-native-serde-codec)
+compare typed and `JsonValue` encoding and decoding with `serde_json` 1.0.154.
 
 The [0.4 benchmark results](https://github.com/codixor/rs-json/blob/v0.5.0/docs/BENCH.md#04-shared-limits-on-arbi-pc) compare the
 limited native slice parser with 0.3.0 on eight fixtures.
