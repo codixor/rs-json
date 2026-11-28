@@ -1,7 +1,18 @@
-mod bounds;
+mod de;
 mod detail;
+mod macros;
+mod number;
+mod raw;
+mod ser;
+mod value;
+mod value_de;
+mod value_ser;
 
+pub use de::{Deserializer, StreamDeserializer};
 pub use detail::{Detail, MAX_DETAIL_CHARS};
+pub use number::Number;
+pub use raw::RawValue;
+pub use value::{Index, Map, Value};
 
 use crate::{Category, FormatError, Limits, Pos, Position};
 use serde::de::DeserializeOwned;
@@ -9,14 +20,30 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{Read, Write};
 
-/// The underlying JSON codec's I/O, syntax, data and end-of-input categories.
-pub use serde_json::error::Category as JsonSerdeCategory;
+/// What kind of input a decode failure met.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JsonSerdeCategory {
+    /// The reader failed.
+    Io,
+    /// The input is not JSON.
+    Syntax,
+    /// The input is JSON, but not of the requested shape or range.
+    Data,
+    /// The input ended early.
+    Eof,
+}
 
 /// Result type for typed JSON encoding and decoding.
 pub type JsonSerdeResult<T> = Result<T, JsonSerdeError>;
 
-/// Workspace-owned JSON value type.
-pub type JsonValue = serde_json::Value;
+/// The owned JSON value type.
+pub type JsonValue = Value;
+
+/// The JSON object type of [`JsonValue`].
+pub type JsonMap<K = String, V = Value> = Map<K, V>;
+
+/// The JSON number type of [`JsonValue`].
+pub type JsonNumber = Number;
 
 /// A Serde codec failure. Formatting preserves numeric position metadata.
 /// [`JsonSerdeError::detail`] can supply fixed diagnostic labels for recognized
@@ -49,27 +76,6 @@ pub enum JsonSerdeError {
 }
 
 impl JsonSerdeError {
-    fn encode(error: &serde_json::Error) -> Self {
-        Self::Serialize {
-            category: if error.is_io() {
-                Category::Io
-            } else {
-                Category::Data
-            },
-            detail: Detail::encode(error),
-        }
-    }
-
-    fn decode(error: &serde_json::Error) -> Self {
-        let (category, detail) = Detail::decode(error);
-        Self::Deserialize {
-            category,
-            line: error.line(),
-            column: error.column(),
-            detail,
-        }
-    }
-
     /// Diagnostic text assembled exclusively from fixed codec labels, such as
     /// "missing field" or "invalid type: a string, expected u16". Field and
     /// variant names, input values and free-form expectations are omitted.
@@ -159,15 +165,63 @@ impl FormatError for JsonSerdeError {
     }
 }
 
-// Every caller prechecks the source or wraps the reader with the same inclusive
-// depth ceiling. The backend's internal counter would reject the 128th opener.
-fn decode_bounded<'de, T: Deserialize<'de>, R: serde_json::de::Read<'de>>(
-    mut decoder: serde_json::Deserializer<R>,
-) -> Result<T, serde_json::Error> {
-    decoder.disable_recursion_limit();
-    let value = T::deserialize(&mut decoder)?;
-    decoder.end()?;
-    Ok(value)
+impl serde::de::Error for JsonSerdeError {
+    fn custom<T: fmt::Display>(message: T) -> Self {
+        data_error(Detail::custom(&message))
+    }
+
+    fn invalid_type(
+        unexpected: serde::de::Unexpected<'_>,
+        expected: &dyn serde::de::Expected,
+    ) -> Self {
+        data_error(Detail::invalid("invalid type: ", &unexpected, expected))
+    }
+
+    fn invalid_value(
+        unexpected: serde::de::Unexpected<'_>,
+        expected: &dyn serde::de::Expected,
+    ) -> Self {
+        data_error(Detail::invalid("invalid value: ", &unexpected, expected))
+    }
+
+    fn invalid_length(_: usize, _: &dyn serde::de::Expected) -> Self {
+        data_error(Detail::fixed("invalid length"))
+    }
+
+    fn unknown_variant(_: &str, _: &'static [&'static str]) -> Self {
+        data_error(Detail::fixed("unknown variant"))
+    }
+
+    fn unknown_field(_: &str, _: &'static [&'static str]) -> Self {
+        data_error(Detail::fixed("unknown field"))
+    }
+
+    fn missing_field(_: &'static str) -> Self {
+        data_error(Detail::fixed("missing field"))
+    }
+
+    fn duplicate_field(_: &'static str) -> Self {
+        data_error(Detail::fixed("duplicate field"))
+    }
+}
+
+/// A custom encode message is dropped: it may quote the value.
+impl serde::ser::Error for JsonSerdeError {
+    fn custom<T: fmt::Display>(_: T) -> Self {
+        Self::Serialize {
+            category: Category::Data,
+            detail: Detail::NONE,
+        }
+    }
+}
+
+fn data_error(detail: Detail) -> JsonSerdeError {
+    JsonSerdeError::Deserialize {
+        category: JsonSerdeCategory::Data,
+        line: 0,
+        column: 0,
+        detail,
+    }
 }
 
 /// Serialize a value to UTF-8 JSON bytes.
@@ -176,7 +230,9 @@ fn decode_bounded<'de, T: Deserialize<'de>, R: serde_json::de::Read<'de>>(
 ///
 /// Returns [`JsonSerdeError`] when serialization fails.
 pub fn to_vec<T: ?Sized + Serialize>(value: &T) -> JsonSerdeResult<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|error| JsonSerdeError::encode(&error))
+    let mut out = Vec::with_capacity(128);
+    to_writer(&mut out, value)?;
+    Ok(out)
 }
 
 /// Serialize a value to pretty UTF-8 JSON bytes.
@@ -185,7 +241,14 @@ pub fn to_vec<T: ?Sized + Serialize>(value: &T) -> JsonSerdeResult<Vec<u8>> {
 ///
 /// Returns [`JsonSerdeError`] when serialization fails.
 pub fn to_vec_pretty<T: ?Sized + Serialize>(value: &T) -> JsonSerdeResult<Vec<u8>> {
-    serde_json::to_vec_pretty(value).map_err(|error| JsonSerdeError::encode(&error))
+    let mut out = Vec::with_capacity(128);
+    to_writer_pretty(&mut out, value)?;
+    Ok(out)
+}
+
+fn into_string(bytes: Vec<u8>) -> String {
+    // The writer emits only UTF-8.
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 /// Serialize a value to a JSON string.
@@ -194,7 +257,7 @@ pub fn to_vec_pretty<T: ?Sized + Serialize>(value: &T) -> JsonSerdeResult<Vec<u8
 ///
 /// Returns [`JsonSerdeError`] when serialization fails.
 pub fn to_string<T: ?Sized + Serialize>(value: &T) -> JsonSerdeResult<String> {
-    serde_json::to_string(value).map_err(|error| JsonSerdeError::encode(&error))
+    to_vec(value).map(into_string)
 }
 
 /// Serialize a value to a pretty JSON string.
@@ -203,7 +266,7 @@ pub fn to_string<T: ?Sized + Serialize>(value: &T) -> JsonSerdeResult<String> {
 ///
 /// Returns [`JsonSerdeError`] when serialization fails.
 pub fn to_string_pretty<T: ?Sized + Serialize>(value: &T) -> JsonSerdeResult<String> {
-    serde_json::to_string_pretty(value).map_err(|error| JsonSerdeError::encode(&error))
+    to_vec_pretty(value).map(into_string)
 }
 
 /// Serialize a value to a writer.
@@ -212,7 +275,7 @@ pub fn to_string_pretty<T: ?Sized + Serialize>(value: &T) -> JsonSerdeResult<Str
 ///
 /// Returns [`JsonSerdeError`] when serialization fails.
 pub fn to_writer<T: ?Sized + Serialize, W: Write>(writer: W, value: &T) -> JsonSerdeResult<()> {
-    serde_json::to_writer(writer, value).map_err(|error| JsonSerdeError::encode(&error))
+    value.serialize(&mut ser::Serializer::compact(writer))
 }
 
 /// Serialize a value to a pretty JSON writer.
@@ -224,16 +287,16 @@ pub fn to_writer_pretty<T: ?Sized + Serialize, W: Write>(
     writer: W,
     value: &T,
 ) -> JsonSerdeResult<()> {
-    serde_json::to_writer_pretty(writer, value).map_err(|error| JsonSerdeError::encode(&error))
+    value.serialize(&mut ser::Serializer::pretty(writer))
 }
 
-/// Convert a typed value into a workspace-owned [`JsonValue`].
+/// Convert a typed value into a [`JsonValue`].
 ///
 /// # Errors
 ///
 /// Returns [`JsonSerdeError`] when serialization fails.
 pub fn to_value<T: ?Sized + Serialize>(value: &T) -> JsonSerdeResult<JsonValue> {
-    serde_json::to_value(value).map_err(|error| JsonSerdeError::encode(&error))
+    value.serialize(value_ser::ValueSerializer)
 }
 
 /// Deserialize a value from UTF-8 JSON bytes.
@@ -245,7 +308,14 @@ pub fn from_slice<'de, T: Deserialize<'de>>(slice: &'de [u8]) -> JsonSerdeResult
     from_slice_with_limits(slice, Limits::default())
 }
 
-/// Decode a UTF-8 byte slice using inclusive shared bounds. Values can borrow from the slice.
+fn decode<'de, T: Deserialize<'de>>(mut de: Deserializer<'de>) -> JsonSerdeResult<T> {
+    let value = T::deserialize(&mut de)?;
+    de.end()?;
+    Ok(value)
+}
+
+/// Decode a UTF-8 byte slice within inclusive bounds. Values can borrow from the slice.
+/// Nesting is capped at 128 levels.
 ///
 /// # Errors
 /// Returns a limit or codec diagnostic.
@@ -253,9 +323,7 @@ pub fn from_slice_with_limits<'de, T: Deserialize<'de>>(
     slice: &'de [u8],
     limits: Limits,
 ) -> JsonSerdeResult<T> {
-    bounds::check_slice(slice, limits)?;
-    decode_bounded(serde_json::Deserializer::from_slice(slice))
-        .map_err(|error| JsonSerdeError::decode(&error))
+    decode(Deserializer::from_slice_with_limits(slice, limits))
 }
 
 /// Deserialize a value from a JSON string slice.
@@ -267,7 +335,7 @@ pub fn from_str<'de, T: Deserialize<'de>>(source: &'de str) -> JsonSerdeResult<T
     from_str_with_limits(source, Limits::default())
 }
 
-/// Decode a string with inclusive shared bounds.
+/// Decode a string within inclusive bounds. Nesting is capped at 128 levels.
 ///
 /// # Errors
 /// Returns a limit or codec diagnostic.
@@ -275,10 +343,11 @@ pub fn from_str_with_limits<'de, T: Deserialize<'de>>(
     source: &'de str,
     limits: Limits,
 ) -> JsonSerdeResult<T> {
-    bounds::check_slice(source.as_bytes(), limits)?;
-    decode_bounded(serde_json::Deserializer::from_str(source))
-        .map_err(|error| JsonSerdeError::decode(&error))
+    decode(Deserializer::from_str_with_limits(source, limits))
 }
+
+/// Longest escape (`\uXXXX\uXXXX`) plus a 4-byte UTF-8 sequence.
+const READ_MARGIN: u64 = 16;
 
 /// Deserialize a value from a reader.
 ///
@@ -289,7 +358,8 @@ pub fn from_reader<T: DeserializeOwned, R: Read>(reader: R) -> JsonSerdeResult<T
     from_reader_with_limits(reader, Limits::default())
 }
 
-/// Decode a reader incrementally with inclusive shared bounds.
+/// Decode a reader within inclusive bounds. The reader is read into memory,
+/// at most `max_document_bytes` of it, and then decoded as a slice.
 ///
 /// # Errors
 /// Returns a limit, I/O or codec diagnostic.
@@ -297,19 +367,27 @@ pub fn from_reader_with_limits<T: DeserializeOwned, R: Read>(
     reader: R,
     limits: Limits,
 ) -> JsonSerdeResult<T> {
-    let mut input = bounds::BoundedRead::new(reader, limits);
-    let decoded = decode_bounded(serde_json::Deserializer::from_reader(&mut input));
-    if let Some(pos) = input.limit_position() {
-        return Err(JsonSerdeError::Limit { pos });
-    }
-    decoded.map_err(|error| JsonSerdeError::decode(&error))
+    let mut buf = Vec::new();
+    reader
+        .take(limits.max_document_bytes.saturating_add(READ_MARGIN))
+        .read_to_end(&mut buf)
+        .map_err(|_| JsonSerdeError::Deserialize {
+            category: JsonSerdeCategory::Io,
+            line: 0,
+            column: 0,
+            detail: Detail::NONE,
+        })?;
+    // A few bytes past the bound are kept, so a token, escape or UTF-8
+    // sequence that crosses it is still complete and the slice parser
+    // reports the first exceeded limit where it would for the whole input.
+    from_slice_with_limits(&buf, limits)
 }
 
-/// Convert a workspace-owned [`JsonValue`] into a typed value.
+/// Convert a [`JsonValue`] into a typed value.
 ///
 /// # Errors
 ///
 /// Returns [`JsonSerdeError`] when decoding fails.
 pub fn from_value<T: DeserializeOwned>(value: JsonValue) -> JsonSerdeResult<T> {
-    serde_json::from_value(value).map_err(|error| JsonSerdeError::decode(&error))
+    T::deserialize(value)
 }

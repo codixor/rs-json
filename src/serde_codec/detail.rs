@@ -3,7 +3,6 @@
 //! Treat every part of that text as untrusted, including a visitor's expectation.
 
 use core::fmt;
-use serde_json::error::Category;
 use std::borrow::Cow;
 use std::io::Write;
 
@@ -16,34 +15,6 @@ pub const MAX_DETAIL_CHARS: usize = 256;
 pub struct Detail(Option<Cow<'static, str>>);
 
 const NUMBER_RANGE: &str = "number out of range";
-const KEY_ERRORS: &[&str] = &[
-    "key must be a string",
-    "float key must be finite (got NaN or +/-inf)",
-];
-const SYNTAX_ERRORS: &[&str] = &[
-    "expected `:`",
-    "expected `,` or `]`",
-    "expected `,` or `}`",
-    "expected ident",
-    "expected value",
-    "expected `\"`",
-    "invalid escape",
-    "invalid number",
-    "invalid unicode code point",
-    "control character (\\u0000-\\u001F) found while parsing a string",
-    "invalid value: expected key to be a number in quotes",
-    "lone leading surrogate in hex escape",
-    "trailing comma",
-    "trailing characters",
-    "unexpected end of hex escape",
-    "recursion limit exceeded",
-];
-const EOF_ERRORS: &[&str] = &[
-    "EOF while parsing a list",
-    "EOF while parsing an object",
-    "EOF while parsing a string",
-    "EOF while parsing a value",
-];
 const EXPECTATIONS: &[&str] = &[
     "u8",
     "u16",
@@ -84,48 +55,36 @@ impl Detail {
         self.0.as_deref()
     }
 
-    fn fixed(label: &'static str) -> Self {
-        Self(Some(Cow::Borrowed(label)))
-    }
-
     pub(crate) fn decode_number() -> Self {
         Self::fixed(NUMBER_RANGE)
     }
 
-    pub(super) fn decode(error: &serde_json::Error) -> (Category, Self) {
-        let category = error.classify();
-        if category == Category::Io {
-            return (category, Self::NONE);
-        }
-        let mut scratch = [0; MAX_DETAIL_CHARS];
-        let Some(message) = message_without_position(error, &mut scratch) else {
-            return (category, Self::NONE);
-        };
-        let label = match category {
-            // serde_json groups an out-of-range number with grammar failures.
-            Category::Syntax if message == NUMBER_RANGE => {
-                return (Category::Data, Self::decode_number());
-            }
-            Category::Syntax => {
-                lookup(message, SYNTAX_ERRORS).or_else(|| lookup(message, KEY_ERRORS))
-            }
-            Category::Eof => lookup(message, EOF_ERRORS),
-            Category::Data => return (category, Self::data(message)),
-            Category::Io => None,
-        };
-        (category, label.map_or(Self::NONE, Self::fixed))
+    /// A fixed label.
+    pub(crate) fn fixed(label: &'static str) -> Self {
+        Self(Some(Cow::Borrowed(label)))
     }
 
-    pub(super) fn encode(error: &serde_json::Error) -> Self {
-        // Built-in map key errors are Syntax. Skip I/O errors and custom
-        // serialization errors (Data) without invoking their Display.
-        if !error.is_syntax() {
-            return Self::NONE;
-        }
+    /// `invalid type: <kind>[, expected <label>]`. Only the kind of the
+    /// unexpected value and a recognized expectation survive.
+    pub(crate) fn invalid(
+        prefix: &'static str,
+        unexpected: &serde::de::Unexpected<'_>,
+        expected: &dyn serde::de::Expected,
+    ) -> Self {
+        let kind = unexpected_kind(unexpected);
         let mut scratch = [0; MAX_DETAIL_CHARS];
-        message_without_position(error, &mut scratch)
-            .and_then(|message| lookup(message, KEY_ERRORS))
-            .map_or(Self::NONE, Self::fixed)
+        let label = bounded(&mut scratch, format_args!("{expected}"))
+            .and_then(|text| lookup(text, EXPECTATIONS));
+        Self(Some(Cow::Owned(match label {
+            Some(label) => format!("{prefix}{kind}, expected {label}"),
+            None => format!("{prefix}{kind}"),
+        })))
+    }
+
+    /// A custom message can only select one of the fixed labels.
+    pub(crate) fn custom(message: &dyn fmt::Display) -> Self {
+        let mut scratch = [0; MAX_DETAIL_CHARS];
+        bounded(&mut scratch, format_args!("{message}")).map_or(Self::NONE, Self::data)
     }
 
     fn data(message: &str) -> Self {
@@ -133,7 +92,7 @@ impl Detail {
             if let Some(rest) = message.strip_prefix(prefix) {
                 let (unexpected, expectation) =
                     rest.rsplit_once(", expected ").unwrap_or((rest, ""));
-                let kind = unexpected_kind(unexpected);
+                let kind = unexpected_text_kind(unexpected);
                 let detail = match lookup(expectation, EXPECTATIONS) {
                     Some(label) => format!("{prefix}{kind}, expected {label}"),
                     None => format!("{prefix}{kind}"),
@@ -174,25 +133,39 @@ impl fmt::Debug for Detail {
     }
 }
 
-// serde_json exposes no public message accessor. Inspect only diagnostics that
-// fit in the scratch buffer. A partial message must never be classified.
-fn message_without_position<'a>(
-    error: &serde_json::Error,
-    scratch: &'a mut [u8],
-) -> Option<&'a str> {
+// Format into a fixed buffer. A message that does not fit is never classified.
+fn bounded<'a>(scratch: &'a mut [u8], args: fmt::Arguments<'_>) -> Option<&'a str> {
     let capacity = scratch.len();
     let mut writer = &mut *scratch;
-    write!(writer, "{error}").ok()?;
+    writer.write_fmt(args).ok()?;
     let used = capacity - writer.len();
-    let text = str::from_utf8(scratch.get(..used)?).ok()?;
-    if error.line() == 0 {
-        Some(text)
-    } else {
-        text.rsplit_once(" at line ").map(|(message, _)| message)
+    str::from_utf8(scratch.get(..used)?).ok()
+}
+
+fn unexpected_kind(unexpected: &serde::de::Unexpected<'_>) -> &'static str {
+    use serde::de::Unexpected as U;
+    match unexpected {
+        U::Bool(_) => "a boolean",
+        U::Unsigned(_) | U::Signed(_) => "an integer",
+        U::Float(_) => "a floating point number",
+        U::Char(_) => "a character",
+        U::Str(_) => "a string",
+        U::Bytes(_) => "a byte array",
+        U::Unit => "null",
+        U::Option => "an Option value",
+        U::NewtypeStruct => "a newtype struct",
+        U::Seq => "a sequence",
+        U::Map => "a map",
+        U::Enum => "an enum",
+        U::UnitVariant => "a unit variant",
+        U::NewtypeVariant => "a newtype variant",
+        U::TupleVariant => "a tuple variant",
+        U::StructVariant => "a struct variant",
+        U::Other(_) => "a value",
     }
 }
 
-fn unexpected_kind(unexpected: &str) -> &'static str {
+fn unexpected_text_kind(unexpected: &str) -> &'static str {
     for (prefix, kind) in [
         ("string ", "a string"),
         ("integer ", "an integer"),

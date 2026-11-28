@@ -31,7 +31,7 @@ pub mod unescape;
 pub mod ndjson;
 
 #[cfg(feature = "serde")]
-/// Typed serialization and deserialization delegated to `serde_json`.
+/// Typed serialization and deserialization on rs-json's own parser and writer.
 pub mod serde_codec;
 
 #[cfg(feature = "ld")]
@@ -50,11 +50,18 @@ pub use crate::ld::{JsonLdArray, JsonLdDocument, JsonLdObject};
 #[cfg(feature = "serde")]
 #[doc(inline)]
 pub use crate::serde_codec::{
-    Detail as JsonSerdeDetail, JsonSerdeCategory, JsonSerdeError, JsonSerdeResult, JsonValue,
-    from_reader, from_reader_with_limits, from_slice, from_slice_with_limits, from_str,
-    from_str_with_limits, from_value, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty,
-    to_writer, to_writer_pretty,
+    Deserializer, Detail as JsonSerdeDetail, JsonMap, JsonNumber, JsonSerdeCategory,
+    JsonSerdeError, JsonSerdeResult, JsonValue, RawValue, StreamDeserializer, from_reader,
+    from_reader_with_limits, from_slice, from_slice_with_limits, from_str, from_str_with_limits,
+    from_value, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty, to_writer,
+    to_writer_pretty,
 };
+
+#[cfg(feature = "serde")]
+#[doc(hidden)]
+pub mod __private {
+    pub use alloc::vec;
+}
 
 pub use crate::dom::{Document, Parser, Value, ValueKind};
 pub use crate::error::{Error, ErrorKind, Pos};

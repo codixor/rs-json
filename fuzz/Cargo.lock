@@ -124,7 +124,6 @@ dependencies = [
  "memchr",
  "rs-format",
  "serde",
- "serde_json",
  "simdutf8",
  "thiserror",
  "wide",
