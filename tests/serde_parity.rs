@@ -454,3 +454,140 @@ fn readme_native_codec_example() {
     de.end().unwrap();
     assert_eq!(value, json!([1]));
 }
+
+#[test]
+fn review_fixes_match_serde_json() {
+    use std::collections::{BTreeMap, HashMap};
+
+    // 128-bit integers decode whole.
+    for text in [
+        "18446744073709551616",
+        "340282366920938463463374607431768211455",
+        "0",
+    ] {
+        assert_eq!(
+            rs_json::from_str::<u128>(text).ok(),
+            serde_json::from_str::<u128>(text).ok()
+        );
+    }
+    for text in [
+        "-0",
+        "-170141183460469231731687303715884105728",
+        "170141183460469231731687303715884105727",
+    ] {
+        assert_eq!(
+            rs_json::from_str::<i128>(text).ok(),
+            serde_json::from_str::<i128>(text).ok()
+        );
+    }
+    assert_eq!(
+        rs_json::from_str::<u128>(&rs_json::to_string(&u128::MAX).unwrap()).unwrap(),
+        u128::MAX
+    );
+
+    // An Option map key writes its inner key.
+    let map: BTreeMap<Option<u8>, u8> = [(Some(1), 1)].into_iter().collect();
+    assert_eq!(
+        rs_json::to_string(&map).unwrap(),
+        serde_json::to_string(&map).unwrap()
+    );
+    let none: BTreeMap<Option<u8>, u8> = [(None, 1)].into_iter().collect();
+    assert!(rs_json::to_string(&none).is_err() && serde_json::to_string(&none).is_err());
+
+    // Numeric keys follow JSON's number grammar.
+    for text in [
+        r#"{"+1":2}"#,
+        r#"{"01":2}"#,
+        r#"{" 1":2}"#,
+        r#"{"1":2}"#,
+        r#"{"1.0":2}"#,
+        r#"{"1":2}"#,
+    ] {
+        assert_eq!(
+            rs_json::from_str::<HashMap<u32, u8>>(text).is_ok(),
+            serde_json::from_str::<HashMap<u32, u8>>(text).is_ok(),
+            "{text}"
+        );
+    }
+    for text in [r#"{"-0":2}"#, r#"{"-1":2}"#] {
+        assert_eq!(
+            rs_json::from_str::<HashMap<i8, u8>>(text).is_ok(),
+            serde_json::from_str::<HashMap<i8, u8>>(text).is_ok(),
+            "{text}"
+        );
+    }
+    for text in [
+        r#"{"inf":2}"#,
+        r#"{"NaN":2}"#,
+        r#"{"1.5e3":2}"#,
+        r#"{"-0.5":2}"#,
+        r#"{".5":2}"#,
+    ] {
+        assert_eq!(
+            rs_json::from_str::<HashMap<FloatKey, u8>>(text).is_ok(),
+            serde_json::from_str::<HashMap<FloatKey, u8>>(text).is_ok(),
+            "{text}"
+        );
+    }
+
+    // An identifier is a string, never a variant index.
+    assert!(serde_json::from_str::<TagOnly>("[1]").is_err());
+    assert!(rs_json::from_str::<TagOnly>("[1]").is_err());
+    assert!(rs_json::from_str::<String>("1").is_err());
+
+    // f32 refuses a value beyond its range.
+    assert!(serde_json::from_str::<f32>("1.7976931348623157e308").is_err());
+    assert!(rs_json::from_str::<f32>("1.7976931348623157e308").is_err());
+    assert_eq!(
+        rs_json::from_str::<f32>("0.1").unwrap(),
+        serde_json::from_str::<f32>("0.1").unwrap()
+    );
+
+    // A custom error at the top level keeps a position.
+    let error = rs_json::from_str::<Refuse>("\n 7").err().unwrap();
+    assert!(error.to_string().contains("line 2"), "{error}");
+    assert!(!format!("{error} {error:?}").contains("secret-text"));
+
+    // An owned raw value decodes from a reader and from a value.
+    let buf: rs_json::RawValueBuf = rs_json::from_reader(&b" {\"a\": [1]} "[..]).unwrap();
+    assert_eq!(buf.get(), r#"{"a": [1]}"#);
+    let buf: rs_json::RawValueBuf = rs_json::from_value(rs_json::json!({"a": [1]})).unwrap();
+    assert_eq!(buf.get(), r#"{"a":[1]}"#);
+    assert_eq!(rs_json::to_string(&buf).unwrap(), r#"{"a":[1]}"#);
+}
+
+/// A float map key, decoded through `deserialize_f64`.
+#[derive(Debug)]
+struct FloatKey(f64);
+impl PartialEq for FloatKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+impl Eq for FloatKey {}
+impl std::hash::Hash for FloatKey {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.0.to_bits().hash(h);
+    }
+}
+impl<'de> serde::Deserialize<'de> for FloatKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        f64::deserialize(d).map(FloatKey)
+    }
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(tag = "t")]
+#[expect(dead_code, reason = "only the decode result matters")]
+enum TagOnly {
+    X { a: u8 },
+    Y,
+}
+
+struct Refuse;
+impl<'de> serde::Deserialize<'de> for Refuse {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let _ = <u8 as serde::Deserialize>::deserialize(d)?;
+        Err(serde::de::Error::custom("secret-text"))
+    }
+}

@@ -101,6 +101,71 @@ impl<'de: 'a, 'a> Deserialize<'de> for RawValue<'a> {
     }
 }
 
+/// An owned [`RawValue`] that decodes from any input, including a reader or a
+/// [`JsonValue`](crate::JsonValue): the counterpart of `serde_json`'s
+/// `Box<RawValue>`. It always copies the text.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct RawValueBuf(RawValue<'static>);
+
+impl RawValueBuf {
+    /// The JSON text.
+    pub fn get(&self) -> &str {
+        self.0.get()
+    }
+
+    /// The text as a [`RawValue`].
+    pub fn into_raw(self) -> RawValue<'static> {
+        self.0
+    }
+}
+
+impl From<RawValue<'_>> for RawValueBuf {
+    fn from(raw: RawValue<'_>) -> Self {
+        Self(raw.into_owned())
+    }
+}
+
+impl core::ops::Deref for RawValueBuf {
+    type Target = RawValue<'static>;
+    fn deref(&self) -> &RawValue<'static> {
+        &self.0
+    }
+}
+
+/// Shows only the length: the text may be a secret.
+impl fmt::Debug for RawValueBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl Serialize for RawValueBuf {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for RawValueBuf {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct BufVisitor;
+        impl<'de> Visitor<'de> for BufVisitor {
+            type Value = RawValueBuf;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RawValueBuf, A::Error> {
+                match map.next_key::<RawKey>()? {
+                    Some(RawKey) => map
+                        .next_value_seed(RawText)
+                        .map(|raw| RawValueBuf(raw.into_owned())),
+                    None => Err(de::Error::invalid_type(de::Unexpected::Map, &self)),
+                }
+            }
+        }
+        d.deserialize_newtype_struct(RAW_TOKEN, BufVisitor)
+    }
+}
+
 /// The key the codec hands a raw-value visitor before the text.
 struct RawKey;
 

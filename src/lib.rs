@@ -51,10 +51,10 @@ pub use crate::ld::{JsonLdArray, JsonLdDocument, JsonLdObject};
 #[doc(inline)]
 pub use crate::serde_codec::{
     Deserializer, Detail as JsonSerdeDetail, JsonMap, JsonNumber, JsonSerdeCategory,
-    JsonSerdeError, JsonSerdeResult, JsonValue, RawValue, StreamDeserializer, from_reader,
-    from_reader_with_limits, from_slice, from_slice_with_limits, from_str, from_str_with_limits,
-    from_value, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty, to_writer,
-    to_writer_pretty,
+    JsonSerdeError, JsonSerdeResult, JsonValue, RawValue, RawValueBuf, StreamDeserializer,
+    from_reader, from_reader_with_limits, from_slice, from_slice_with_limits, from_str,
+    from_str_with_limits, from_value, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty,
+    to_writer, to_writer_pretty,
 };
 
 #[cfg(feature = "serde")]

@@ -214,7 +214,7 @@ impl<'de> Deserializer<'de> {
     }
 
     /// Give a positionless data error the place of the last token read.
-    fn fix(&self, mut error: JsonSerdeError) -> JsonSerdeError {
+    pub(crate) fn fix(&self, mut error: JsonSerdeError) -> JsonSerdeError {
         if let JsonSerdeError::Deserialize { line, column, .. } = &mut error
             && *line == 0
         {
@@ -291,6 +291,70 @@ impl<'de> Deserializer<'de> {
                 detail: Detail::decode_number(),
             }),
         }
+    }
+
+    fn out_of_range() -> JsonSerdeError {
+        JsonSerdeError::Deserialize {
+            category: JsonSerdeCategory::Data,
+            line: 0,
+            column: 0,
+            detail: Detail::decode_number(),
+        }
+    }
+
+    // An integer token read whole as `i128`/`u128`; anything else as usual.
+    fn wide_integer<V: Visitor<'de>>(&mut self, visitor: V, signed: bool) -> Result<V::Value> {
+        if self.peek()? != Event::Num {
+            return self.any(visitor);
+        }
+        self.next()?;
+        let lexer = self.lexer();
+        if !lexer.number_is_integer() {
+            return self.visit_number(visitor);
+        }
+        let text = core::str::from_utf8(lexer.content_a()).unwrap_or_default();
+        if signed {
+            text.parse::<i128>()
+                .map_err(|_| Self::out_of_range())
+                .and_then(|i| visitor.visit_i128(i))
+        } else if text.starts_with('-') {
+            self.visit_number(visitor)
+        } else {
+            text.parse::<u128>()
+                .map_err(|_| Self::out_of_range())
+                .and_then(|u| visitor.visit_u128(u))
+        }
+    }
+
+    // `f32` refuses a number beyond its range instead of becoming infinite.
+    fn narrow_float<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        if self.peek()? != Event::Num {
+            return self.any(visitor);
+        }
+        self.next()?;
+        let lexer = self.lexer();
+        let fits_64 = lexer.number_is_integer()
+            && (crate::num::parse_u64(lexer.content_a()).is_some()
+                || crate::num::parse_i64(lexer.content_a()).is_some());
+        if !fits_64 {
+            let wide = core::str::from_utf8(lexer.content_a())
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok());
+            #[expect(clippy::cast_possible_truncation, reason = "the range is checked")]
+            if wide.is_some_and(|f| f.is_finite() && (f as f32).is_infinite()) {
+                return Err(Self::out_of_range());
+            }
+        }
+        self.visit_number(visitor)
+    }
+
+    // Strings and identifiers accept only a string token, as `serde_json` does.
+    fn string_only<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        if let Event::Str { .. } = self.peek()? {
+            return self.any(visitor);
+        }
+        let unexpected = self.unexpected()?;
+        Err(de::Error::invalid_type(unexpected, &visitor))
     }
 
     /// Consume one whole value.
@@ -407,9 +471,36 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     forward_to_any! {
         deserialize_bool deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64
-        deserialize_i128 deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64
-        deserialize_u128 deserialize_f32 deserialize_f64 deserialize_char deserialize_str
-        deserialize_string deserialize_unit deserialize_seq deserialize_map deserialize_identifier
+        deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64
+        deserialize_f64 deserialize_char deserialize_unit deserialize_seq deserialize_map
+    }
+
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let result = self.wide_integer(visitor, true);
+        result.map_err(|e| self.fix(e))
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let result = self.wide_integer(visitor, false);
+        result.map_err(|e| self.fix(e))
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let result = self.narrow_float(visitor);
+        result.map_err(|e| self.fix(e))
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let result = self.string_only(visitor);
+        result.map_err(|e| self.fix(e))
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_str(visitor)
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.deserialize_str(visitor)
     }
 
     fn deserialize_unit_struct<V: Visitor<'de>>(
@@ -568,15 +659,70 @@ impl<'de> MapKey<'_, 'de> {
         let escaped = self.escaped()?;
         self.de.text_ref(escaped)
     }
+
+    // A key read as a number or bool: `serde_json` reads those from the
+    // raw key, so an escaped key never matches.
+    fn key(&mut self) -> Result<Text<'de, '_>> {
+        if self.escaped()? {
+            return Ok(Text::Borrowed(""));
+        }
+        self.de.text_ref(false)
+    }
+}
+
+/// Whether a map key is a number in JSON's own grammar, as `serde_json`
+/// requires (no `+`, no leading zeros, no `inf`); integer keys also refuse
+/// a fraction, an exponent and `-0`.
+pub(crate) fn key_is_number(s: &str, integer: bool) -> bool {
+    let b = s.as_bytes();
+    let mut i = usize::from(b.first() == Some(&b'-'));
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while b.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        *i - start
+    };
+    match b.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            digits(&mut i);
+        }
+        _ => return false,
+    }
+    if integer {
+        return i == b.len() && s != "-0";
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        if digits(&mut i) == 0 {
+            return false;
+        }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if digits(&mut i) == 0 {
+            return false;
+        }
+    }
+    i == b.len()
 }
 
 macro_rules! parse_key {
-    ($($method:ident => $visit:ident: $ty:ty),* $(,)?) => {$(
+    ($($method:ident => $visit:ident: $ty:ty, $grammar:expr),* $(,)?) => {$(
         fn $method<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value> {
-            let parsed = self.text()?.parse::<$ty>();
+            let text = self.key()?;
+            let grammar: Option<bool> = $grammar;
+            let parsed = match grammar {
+                Some(integer) if !$crate::serde_codec::de::key_is_number(&text, integer) => None,
+                _ => text.parse::<$ty>().ok(),
+            };
             match parsed {
-                Ok(v) => visitor.$visit(v),
-                Err(_) => Err(de::Error::invalid_type(Unexpected::Str(""), &visitor)),
+                Some(v) => visitor.$visit(v),
+                None => Err(de::Error::invalid_type(Unexpected::Str(""), &visitor)),
             }
         }
     )*};
@@ -592,19 +738,19 @@ impl<'de> de::Deserializer<'de> for MapKey<'_, 'de> {
     }
 
     parse_key! {
-        deserialize_bool => visit_bool: bool,
-        deserialize_i8 => visit_i8: i8,
-        deserialize_i16 => visit_i16: i16,
-        deserialize_i32 => visit_i32: i32,
-        deserialize_i64 => visit_i64: i64,
-        deserialize_i128 => visit_i128: i128,
-        deserialize_u8 => visit_u8: u8,
-        deserialize_u16 => visit_u16: u16,
-        deserialize_u32 => visit_u32: u32,
-        deserialize_u64 => visit_u64: u64,
-        deserialize_u128 => visit_u128: u128,
-        deserialize_f32 => visit_f32: f32,
-        deserialize_f64 => visit_f64: f64,
+        deserialize_bool => visit_bool: bool, None,
+        deserialize_i8 => visit_i8: i8, Some(true),
+        deserialize_i16 => visit_i16: i16, Some(true),
+        deserialize_i32 => visit_i32: i32, Some(true),
+        deserialize_i64 => visit_i64: i64, Some(true),
+        deserialize_i128 => visit_i128: i128, Some(true),
+        deserialize_u8 => visit_u8: u8, Some(true),
+        deserialize_u16 => visit_u16: u16, Some(true),
+        deserialize_u32 => visit_u32: u32, Some(true),
+        deserialize_u64 => visit_u64: u64, Some(true),
+        deserialize_u128 => visit_u128: u128, Some(true),
+        deserialize_f32 => visit_f32: f32, Some(false),
+        deserialize_f64 => visit_f64: f64, Some(false),
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {

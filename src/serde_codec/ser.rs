@@ -652,13 +652,16 @@ macro_rules! reject_scalars {
 /// Rejects every non-scalar; shared by the key and raw writers.
 macro_rules! reject_compounds {
     () => {
+        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<()> {
+            Err(key_error())
+        }
+        reject_compounds!(some);
+    };
+    (some) => {
         fn serialize_bytes(self, _: &[u8]) -> Result<()> {
             Err(key_error())
         }
         fn serialize_none(self) -> Result<()> {
-            Err(key_error())
-        }
-        fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<()> {
             Err(key_error())
         }
         fn serialize_unit(self) -> Result<()> {
@@ -798,7 +801,11 @@ impl<W: Write> ser::Serializer for KeyWriter<'_, W> {
         })()
         .map_err(io_error)
     }
-    reject_compounds!();
+    // `serde_json` writes `Some(k)` as the key `k`; `None` is refused.
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<()> {
+        value.serialize(self)
+    }
+    reject_compounds!(some);
     fn collect_str<T: ?Sized + core::fmt::Display>(self, value: &T) -> Result<()> {
         self.serialize_str(&value.to_string())
     }

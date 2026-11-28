@@ -11,7 +11,7 @@ mod value_ser;
 pub use de::{Deserializer, StreamDeserializer};
 pub use detail::{Detail, MAX_DETAIL_CHARS};
 pub use number::Number;
-pub use raw::RawValue;
+pub use raw::{RawValue, RawValueBuf};
 pub use value::{Index, Map, Value};
 
 use crate::{Category, FormatError, Limits, Pos, Position};
@@ -309,7 +309,7 @@ pub fn from_slice<'de, T: Deserialize<'de>>(slice: &'de [u8]) -> JsonSerdeResult
 }
 
 fn decode<'de, T: Deserialize<'de>>(mut de: Deserializer<'de>) -> JsonSerdeResult<T> {
-    let value = T::deserialize(&mut de)?;
+    let value = T::deserialize(&mut de).map_err(|e| de.fix(e))?;
     de.end()?;
     Ok(value)
 }

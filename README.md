@@ -181,7 +181,8 @@ longer depends on `serde_json`. It covers what a service usually takes from
 | --- | --- |
 | `Value`, `Map`, `Number` | `JsonValue`, `JsonMap`, `JsonNumber` (same methods, indexing, `pointer`, `take`, `From` impls) |
 | `json!` | `rs_json::json!` |
-| `value::RawValue` | `rs_json::RawValue<'a>` (borrow with `#[serde(borrow)]`, or own it with `into_owned`) |
+| `&RawValue` (borrowed) | `rs_json::RawValue<'a>` with `#[serde(borrow)]` |
+| `Box<RawValue>` (owned) | `rs_json::RawValueBuf` (also decodes from a reader or a `JsonValue`) |
 | `Deserializer::from_slice(..).end()`, `.into_iter()` | `rs_json::Deserializer`, `StreamDeserializer` |
 | `from_slice`, `from_str`, `from_reader`, `from_value`, `to_*` | same names |
 
@@ -194,7 +195,15 @@ deliberate ones:
 
 - invalid UTF-8 is rejected everywhere, also inside ignored fields;
 - a `StreamDeserializer` stops after its first error;
-- error text never quotes the input, a key, a value or a custom message.
+- error text never quotes the input, a key, a value or a custom message;
+- nesting stops at 128 levels (`serde_json` stops at 127), also inside
+  skipped fields;
+- error columns can differ by a byte or two from `serde_json`'s.
+
+Not yet covered: a `Deserializer` over a reader, decoding several values
+from one `Deserializer` without `into_iter`, `StreamDeserializer::byte_offset`,
+and `serde_json::Map`'s `with_capacity` and `map::Entry` (`JsonMap` is a
+`BTreeMap`).
 
 ```rust
 use rs_json::{JsonValue, RawValue, json};
