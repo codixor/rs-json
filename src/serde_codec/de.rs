@@ -33,10 +33,7 @@ fn capped(limits: Limits) -> Limits {
 /// Decode one value with `T::deserialize(&mut de)` and then call
 /// [`Deserializer::end`] to reject trailing input, or iterate over a
 /// sequence of whitespace-separated values with [`Deserializer::into_iter`].
-pub type Deserializer<'de> = Decoder<'de, SliceLexer<'de>>;
-
-/// Shared event decoder. Slice inputs can lend their bytes to Serde visitors.
-pub struct Decoder<'de, L: Lexer> {
+pub struct Deserializer<'de, L: Lexer = SliceLexer<'de>> {
     src: Option<&'de [u8]>,
     // The whole input as text once it is known to be UTF-8, so string
     // content is sliced instead of validated again.
@@ -53,6 +50,10 @@ impl<'de> Deserializer<'de> {
     }
 
     /// Read a string with the default [`Limits`].
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "the name Rust JSON readers use"
+    )]
     pub fn from_str(src: &'de str) -> Self {
         Self::from_str_with_limits(src, Limits::default())
     }
@@ -97,6 +98,10 @@ impl<'de> Deserializer<'de> {
 
     /// Decode a sequence of JSON values separated by optional whitespace,
     /// such as newline-delimited JSON.
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "the name Rust JSON readers use"
+    )]
     pub fn into_iter<T: Deserialize<'de>>(self) -> StreamDeserializer<'de, T> {
         let Self {
             src,
@@ -124,7 +129,7 @@ pub(super) fn from_reader<T: de::DeserializeOwned, R: Read>(
     limits: Limits,
 ) -> Result<T> {
     let lexer = ReadLexer::new(reader, crate::config::BufConfig::default(), limits);
-    let mut de = Decoder {
+    let mut de = Deserializer {
         src: None,
         text_src: None,
         parser: PullParser::new(lexer, capped(limits)),
@@ -185,9 +190,9 @@ impl<R: Read> Input for ReadLexer<R> {
 
 #[allow(
     private_bounds,
-    reason = "only the concrete slice alias exposes public methods"
+    reason = "the public constructors select the slice backend"
 )]
-impl<'de, L: Input> Decoder<'de, L> {
+impl<'de, L: Input> Deserializer<'de, L> {
     fn end_document(&mut self) -> Result<()> {
         let mut event = self.next()?;
         if event == Event::End {
@@ -530,7 +535,7 @@ macro_rules! forward_to_any {
     )*};
 }
 
-impl<'de, L: Input> de::Deserializer<'de> for &mut Decoder<'de, L> {
+impl<'de, L: Input> de::Deserializer<'de> for &mut Deserializer<'de, L> {
     type Error = JsonSerdeError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -674,7 +679,7 @@ impl<'de, L: Input> de::Deserializer<'de> for &mut Decoder<'de, L> {
 }
 
 struct Seq<'a, 'de, L: Input> {
-    de: &'a mut Decoder<'de, L>,
+    de: &'a mut Deserializer<'de, L>,
 }
 
 impl<'de, L: Input> de::SeqAccess<'de> for Seq<'_, 'de, L> {
@@ -689,7 +694,7 @@ impl<'de, L: Input> de::SeqAccess<'de> for Seq<'_, 'de, L> {
 }
 
 struct Map<'a, 'de, L: Input> {
-    de: &'a mut Decoder<'de, L>,
+    de: &'a mut Deserializer<'de, L>,
 }
 
 impl<'de, L: Input> de::MapAccess<'de> for Map<'_, 'de, L> {
@@ -710,7 +715,7 @@ impl<'de, L: Input> de::MapAccess<'de> for Map<'_, 'de, L> {
 /// An object key. Keys are strings, but decode into numbers and booleans
 /// when the target asks for one.
 struct MapKey<'a, 'de, L: Input> {
-    de: &'a mut Decoder<'de, L>,
+    de: &'a mut Deserializer<'de, L>,
 }
 
 impl<'de, L: Input> MapKey<'_, 'de, L> {
@@ -853,7 +858,7 @@ impl<'de, L: Input> de::Deserializer<'de> for MapKey<'_, 'de, L> {
 
 /// A variant given as a bare string.
 struct UnitOnly<'a, 'de, L: Input> {
-    de: &'a mut Decoder<'de, L>,
+    de: &'a mut Deserializer<'de, L>,
 }
 
 impl<'de, L: Input> de::EnumAccess<'de> for UnitOnly<'_, 'de, L> {
@@ -895,7 +900,7 @@ impl<'de, L: Input> de::VariantAccess<'de> for UnitOnly<'_, 'de, L> {
 
 /// A variant given as `{"Name": content}`.
 struct Variant<'a, 'de, L: Input> {
-    de: &'a mut Decoder<'de, L>,
+    de: &'a mut Deserializer<'de, L>,
 }
 
 impl<'de, L: Input> de::EnumAccess<'de> for Variant<'_, 'de, L> {
