@@ -144,13 +144,17 @@ cargo add serde@1 --features derive
 
 With the `serde` feature, `JsonSerdeError::detail()` can identify a missing
 or duplicate field, an unknown field or variant, the kinds involved in a type
-mismatch, or a JSON grammar error. Every word comes from a fixed set of labels.
-Field and variant names, input values, custom error text and free-form type
-expectations are omitted. A custom decode error with recognized wording can
-select the same labels. Unrecognized or oversized messages yield `None`.
-`Display` and `Debug` preserve numeric position metadata, and `Display` names a
-missing or duplicate field the type declares ("missing field `auth`"); its
-`detail()` stays the bare label and `JsonSerdeDetail::field()` returns the name. On Serde decode errors,
+mismatch, or a JSON grammar error. Every word of `detail()` comes from a fixed
+set of labels. Field and variant names, input values, custom error text and
+free-form type expectations are omitted from it. A custom decode error with
+recognized wording can select the same labels. Unrecognized or oversized
+messages yield `None`. `Display` and `Debug` preserve numeric position
+metadata. Since 0.6, `Display` and `JsonSerdeError::field()` also name a
+missing or duplicate field that the type declares ("missing field `auth`"),
+when the name is at most 64 identifier-like characters. Serde's derives pass
+that name from the type; a hand-written `Deserialize` that passes input text
+to `missing_field` would defeat this, so do not do that. Two errors that
+differ only in the field they name are no longer equal. On Serde decode errors,
 the backend reports these coordinates, and custom errors can supply them.
 
 ```rust

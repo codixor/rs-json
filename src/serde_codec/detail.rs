@@ -9,6 +9,9 @@ use std::io::Write;
 /// Upper bound on the character count of a diagnostic detail.
 pub const MAX_DETAIL_CHARS: usize = 256;
 
+/// Longest declared field name an error names.
+const MAX_FIELD_CHARS: usize = 64;
+
 /// A diagnostic assembled exclusively from the codec's fixed labels, plus,
 /// for a missing or duplicate field, the field name the type declares.
 /// Its `Debug` representation indicates only whether a detail is present.
@@ -67,8 +70,16 @@ impl Detail {
 
     /// A fixed label naming a field the type itself declares (never one
     /// read from the input).
+    /// Serde derives pass the name from the type, but a hand-written impl
+    /// can pass any `'static` text, so only a short identifier-like name is
+    /// kept; anything else leaves the bare label.
     pub(crate) fn declared(label: &'static str, field: &'static str) -> Self {
-        Self(Some(Cow::Borrowed(label)), Some(field))
+        let plain = !field.is_empty()
+            && field.len() <= MAX_FIELD_CHARS
+            && field.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@' | b'$')
+            });
+        Self(Some(Cow::Borrowed(label)), plain.then_some(field))
     }
 
     /// The declared field name a missing- or duplicate-field error names.

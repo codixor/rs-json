@@ -65,7 +65,8 @@ pub enum JsonSerdeError {
         line: usize,
         /// Source column as reported by the codec. It can be zero at a line boundary.
         column: usize,
-        /// Fixed diagnostic labels for a recognized decoding failure.
+        /// Fixed diagnostic labels for a recognized decoding failure, plus the
+        /// declared name of a missing or duplicate field.
         detail: Detail,
     },
     /// Encoded input exceeded a configured parser bound.
@@ -84,6 +85,15 @@ impl JsonSerdeError {
     pub fn detail(&self) -> Option<&str> {
         match self {
             Self::Serialize { detail, .. } | Self::Deserialize { detail, .. } => detail.as_str(),
+            Self::Limit { .. } => None,
+        }
+    }
+
+    /// The declared field a missing- or duplicate-field error names: a
+    /// short identifier-like name from the type, never input text.
+    pub fn field(&self) -> Option<&'static str> {
+        match self {
+            Self::Serialize { detail, .. } | Self::Deserialize { detail, .. } => detail.field(),
             Self::Limit { .. } => None,
         }
     }
