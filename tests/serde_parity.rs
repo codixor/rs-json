@@ -667,6 +667,10 @@ fn raw_protocol_requires_one_complete_json_value() {
     #[serde(rename = "$rs_json::private::RawValue")]
     struct RawPayload<'a>(&'a str);
 
+    let valid = [("$rs_json::private::RawValue", "[1, 2]")];
+    let foreign = MapDeserializer::<_, Error>::new(valid.into_iter());
+    assert_eq!(RawValue::deserialize(foreign).unwrap().get(), "[1, 2]");
+    assert_eq!(rs_json::to_string(&RawPayload("[1, 2]")).unwrap(), "[1, 2]");
     for text in ["", "[", "1 2"] {
         let entries = [("$rs_json::private::RawValue", text)];
         let foreign = MapDeserializer::<_, Error>::new(entries.into_iter());
@@ -676,6 +680,29 @@ fn raw_protocol_requires_one_complete_json_value() {
         let mut output = Vec::new();
         assert!(rs_json::to_writer(&mut output, &RawPayload(text)).is_err());
         assert_eq!(output.as_slice(), b"");
+    }
+}
+
+#[test]
+fn struct_schema_filters_custom_field_candidates() {
+    fn reject<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+        u8::deserialize(d)?;
+        Err(serde::de::Error::missing_field("unverified_identifier"))
+    }
+    #[derive(Debug, Deserialize)]
+    struct Record {
+        #[serde(rename = "item", deserialize_with = "reject")]
+        _item: u8,
+    }
+    let value = json!({"item": 1});
+    for error in [
+        rs_json::from_str::<Record>(r#"{"item":1}"#).unwrap_err(),
+        Record::deserialize(&value).unwrap_err(),
+        rs_json::from_value::<Record>(value).unwrap_err(),
+    ] {
+        assert_eq!(error.field(), None);
+        assert_eq!(error.detail(), Some("missing field"));
+        assert!(!format!("{error} {error:?}").contains("unverified_identifier"));
     }
 }
 
