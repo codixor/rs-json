@@ -650,5 +650,5 @@ fn errors_stay_small() {
         "{}",
         size_of::<rs_json::JsonSerdeError>()
     );
-    assert_eq!(size_of::<rs_json::JsonSerdeDetail>(), 8);
+    assert_eq!(size_of::<rs_json::JsonSerdeDetail>(), size_of::<usize>());
 }
