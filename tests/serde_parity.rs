@@ -591,3 +591,53 @@ impl<'de> serde::Deserialize<'de> for Refuse {
         Err(serde::de::Error::custom("secret-text"))
     }
 }
+
+#[test]
+fn declared_field_names_appear_in_display() {
+    #[derive(serde::Deserialize, Debug)]
+    #[expect(dead_code, reason = "only the error matters")]
+    struct Envelope {
+        auth: u8,
+    }
+    let error = rs_json::from_str::<Envelope>(r#"{"other": "secret-value"}"#).unwrap_err();
+    assert_eq!(error.detail(), Some("missing field"));
+    let text = error.to_string();
+    assert!(text.contains("missing field `auth`"), "{text}");
+    assert!(
+        !text.contains("secret") && !text.contains("other"),
+        "{text}"
+    );
+    let error = rs_json::from_str::<Envelope>(r#"{"auth": 1, "auth": 2}"#).unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate field `auth`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn only_plain_declared_names_are_named() {
+    #[derive(serde::Deserialize, Debug)]
+    #[expect(dead_code, reason = "only the error matters")]
+    struct Envelope {
+        auth: u8,
+    }
+    use serde::de::Error as _;
+    let plain = rs_json::JsonSerdeError::missing_field("auth");
+    assert_eq!(plain.field(), Some("auth"));
+    for odd in ["we`ird\nname", "", "a b", "x\u{e9}"] {
+        let error =
+            rs_json::JsonSerdeError::missing_field(Box::leak(odd.to_owned().into_boxed_str()));
+        assert_eq!(error.field(), None);
+        assert!(!error.to_string().contains('`'), "{error}");
+    }
+    let long: &'static str = Box::leak("a".repeat(65).into_boxed_str());
+    assert_eq!(rs_json::JsonSerdeError::duplicate_field(long).field(), None);
+    // A custom message shaped like the label names nothing.
+    let custom = rs_json::JsonSerdeError::custom("missing field `SECRET`");
+    assert_eq!(custom.field(), None);
+    assert!(!custom.to_string().contains("SECRET"));
+    // The value decoder names the field too.
+    let error = rs_json::from_value::<Envelope>(rs_json::json!({})).unwrap_err();
+    assert_eq!(error.field(), Some("auth"));
+    assert!(error.to_string().contains("missing field `auth`"));
+}
