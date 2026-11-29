@@ -675,7 +675,7 @@ fn raw_protocol_requires_one_complete_json_value() {
         assert!(RawValue::deserialize(foreign).is_err());
         let mut output = Vec::new();
         assert!(rs_json::to_writer(&mut output, &RawPayload(text)).is_err());
-        assert!(output.is_empty());
+        assert_eq!(output.as_slice(), b"");
     }
 }
 
