@@ -593,7 +593,7 @@ impl<'de> serde::Deserialize<'de> for Refuse {
 }
 
 #[test]
-fn declared_field_names_appear_in_display() {
+fn schema_fields_are_available_only_by_explicit_lookup() {
     #[derive(serde::Deserialize, Debug)]
     #[expect(dead_code, reason = "only the error matters")]
     struct Envelope {
@@ -602,16 +602,16 @@ fn declared_field_names_appear_in_display() {
     let error = rs_json::from_str::<Envelope>(r#"{"other": "secret-value"}"#).unwrap_err();
     assert_eq!(error.detail(), Some("missing field"));
     let text = error.to_string();
-    assert!(text.contains("missing field `auth`"), "{text}");
+    assert_eq!(error.field(), Some("auth"));
+    assert!(!text.contains("auth"), "{text}");
     assert!(
         !text.contains("secret") && !text.contains("other"),
         "{text}"
     );
     let error = rs_json::from_str::<Envelope>(r#"{"auth": 1, "auth": 2}"#).unwrap_err();
-    assert!(
-        error.to_string().contains("duplicate field `auth`"),
-        "{error}"
-    );
+    assert_eq!(error.field(), Some("auth"));
+    assert_eq!(error.detail(), Some("duplicate field"));
+    assert!(!error.to_string().contains("auth"));
 }
 
 #[test]
@@ -623,7 +623,9 @@ fn only_plain_declared_names_are_named() {
     }
     use serde::de::Error as _;
     let plain = rs_json::JsonSerdeError::missing_field("auth");
-    assert_eq!(plain.field(), Some("auth"));
+    assert_eq!(plain.field(), None);
+    assert!(!plain.to_string().contains("auth"));
+    assert!(!format!("{plain:?}").contains("auth"));
     for odd in ["we`ird\nname", "", "a b", "x\u{e9}"] {
         let error =
             rs_json::JsonSerdeError::missing_field(Box::leak(odd.to_owned().into_boxed_str()));
@@ -632,6 +634,10 @@ fn only_plain_declared_names_are_named() {
     }
     let long: &'static str = Box::leak("a".repeat(65).into_boxed_str());
     assert_eq!(rs_json::JsonSerdeError::duplicate_field(long).field(), None);
+    let unchecked = rs_json::JsonSerdeError::duplicate_field("unverified_identifier");
+    assert_eq!(unchecked.field(), None);
+    assert_eq!(unchecked.detail(), Some("duplicate field"));
+    assert!(!format!("{unchecked} {unchecked:?}").contains("unverified_identifier"));
     // A custom message shaped like the label names nothing.
     let custom = rs_json::JsonSerdeError::custom("missing field `SECRET`");
     assert_eq!(custom.field(), None);
@@ -639,7 +645,7 @@ fn only_plain_declared_names_are_named() {
     // The value decoder names the field too.
     let error = rs_json::from_value::<Envelope>(rs_json::json!({})).unwrap_err();
     assert_eq!(error.field(), Some("auth"));
-    assert!(error.to_string().contains("missing field `auth`"));
+    assert!(!error.to_string().contains("auth"));
 }
 
 #[test]
@@ -651,4 +657,132 @@ fn errors_stay_small() {
         size_of::<rs_json::JsonSerdeError>()
     );
     assert_eq!(size_of::<rs_json::JsonSerdeDetail>(), size_of::<usize>());
+}
+
+#[test]
+fn raw_protocol_requires_one_complete_json_value() {
+    use serde::de::value::{Error, MapDeserializer};
+
+    #[derive(Serialize)]
+    #[serde(rename = "$rs_json::private::RawValue")]
+    struct RawPayload<'a>(&'a str);
+
+    let valid = [("$rs_json::private::RawValue", "[1, 2]")];
+    let foreign = MapDeserializer::<_, Error>::new(valid.into_iter());
+    assert_eq!(RawValue::deserialize(foreign).unwrap().get(), "[1, 2]");
+    assert_eq!(rs_json::to_string(&RawPayload("[1, 2]")).unwrap(), "[1, 2]");
+    for text in ["", "[", "1 2"] {
+        let entries = [("$rs_json::private::RawValue", text)];
+        let foreign = MapDeserializer::<_, Error>::new(entries.into_iter());
+        assert!(rs_json::RawValueBuf::deserialize(foreign).is_err());
+        let foreign = MapDeserializer::<_, Error>::new(entries.into_iter());
+        assert!(RawValue::deserialize(foreign).is_err());
+        let mut output = Vec::new();
+        assert!(rs_json::to_writer(&mut output, &RawPayload(text)).is_err());
+        assert_eq!(output.as_slice(), b"");
+    }
+}
+
+#[test]
+fn struct_schema_filters_custom_field_candidates() {
+    fn reject<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+        u8::deserialize(d)?;
+        Err(serde::de::Error::missing_field("unverified_identifier"))
+    }
+    #[derive(Debug, Deserialize)]
+    struct Record {
+        #[serde(rename = "item", deserialize_with = "reject")]
+        _item: u8,
+    }
+    let value = json!({"item": 1});
+    for error in [
+        rs_json::from_str::<Record>(r#"{"item":1}"#).unwrap_err(),
+        Record::deserialize(&value).unwrap_err(),
+        rs_json::from_value::<Record>(value).unwrap_err(),
+    ] {
+        assert_eq!(error.field(), None);
+        assert_eq!(error.detail(), Some("missing field"));
+        assert!(!format!("{error} {error:?}").contains("unverified_identifier"));
+    }
+}
+
+#[test]
+fn reader_reports_the_first_parse_error_before_requesting_more_bytes() {
+    use std::io::{self, Read};
+    struct NoMoreReads;
+    impl Read for NoMoreReads {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("unexpected read after the error was already known");
+        }
+    }
+    for (input, expected) in [
+        (b"?".as_slice(), rs_json::JsonSerdeCategory::Syntax),
+        (b"[".as_slice(), rs_json::JsonSerdeCategory::Data),
+    ] {
+        let error = rs_json::from_reader::<bool, _>(input.chain(NoMoreReads)).unwrap_err();
+        assert_eq!(error.category(), Some(expected));
+    }
+    let limit = rs_json::Limits {
+        max_depth: 0,
+        ..rs_json::Limits::default()
+    };
+    let error =
+        rs_json::from_reader_with_limits::<JsonValue, _>(b"[".as_slice().chain(NoMoreReads), limit)
+            .unwrap_err();
+    assert!(matches!(error, rs_json::JsonSerdeError::Limit { .. }));
+}
+
+#[test]
+fn reader_raw_value_preserves_spelling_across_refills() {
+    use std::io::{self, Read};
+    struct Chunks<'a>(&'a [u8], usize);
+    impl Read for Chunks<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.1);
+            self.0.read(&mut buf[..n])
+        }
+    }
+    let text = "{ \"items\" : [ 1.2000,\n \"a\\u0062\", true ] }";
+    for n in [1, 7, 64, 8192] {
+        let raw: rs_json::RawValueBuf = rs_json::from_reader(Chunks(text.as_bytes(), n)).unwrap();
+        assert_eq!(raw.get(), text);
+    }
+}
+
+#[test]
+fn f32_rounds_once_at_the_requested_precision() {
+    for text in ["1.0000000596046448", "-1.0000000596046448", "-0", "1e-45"] {
+        let expected = text.parse::<f32>().unwrap().to_bits();
+        assert_eq!(rs_json::from_str::<f32>(text).unwrap().to_bits(), expected);
+        assert_eq!(
+            rs_json::from_reader::<f32, _>(text.as_bytes())
+                .unwrap()
+                .to_bits(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn nested_strings_and_map_keys_borrow_from_json_value() {
+    #[derive(Deserialize)]
+    struct Row<'a> {
+        label: &'a str,
+    }
+    #[derive(Deserialize)]
+    enum Item<'a> {
+        Named(#[serde(borrow)] Row<'a>),
+    }
+    let value = json!({"key": [{"Named": {"label": "sample"}}]});
+    let result = BTreeMap::<&str, Vec<Item<'_>>>::deserialize(&value).unwrap();
+    let (key, items) = result.first_key_value().unwrap();
+    let Item::Named(row) = &items[0];
+    let original_key = value.as_object().unwrap().first_key_value().unwrap().0;
+    assert_eq!(key.as_ptr(), original_key.as_ptr());
+    let original = value
+        .pointer("/key/0/Named/label")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert_eq!(row.label.as_ptr(), original.as_ptr());
 }

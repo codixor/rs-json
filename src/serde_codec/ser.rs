@@ -811,7 +811,7 @@ impl<W: Write> ser::Serializer for KeyWriter<'_, W> {
     }
 }
 
-/// Writes a [`super::RawValue`]'s text verbatim; it was validated when made.
+/// Validates the raw-value protocol payload before writing it verbatim.
 struct RawWriter<'a, W>(&'a mut W);
 
 impl<W: Write> ser::Serializer for RawWriter<'_, W> {
@@ -826,6 +826,10 @@ impl<W: Write> ser::Serializer for RawWriter<'_, W> {
     type SerializeStructVariant = Impossible<(), JsonSerdeError>;
 
     fn serialize_str(self, v: &str) -> Result<()> {
+        super::raw::validate_text(v).map_err(|_| JsonSerdeError::Serialize {
+            category: Category::Data,
+            detail: Detail::fixed("invalid raw JSON value"),
+        })?;
         self.0.write_all(v.as_bytes()).map_err(io_error)
     }
     reject_scalars!();

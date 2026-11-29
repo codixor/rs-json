@@ -20,6 +20,19 @@ pub struct RawValue<'a> {
     json: Cow<'a, str>,
 }
 
+// A Serde name is a protocol marker, not proof of validation. Check raw text
+// again at protocol boundaries, without imposing default size limits on a
+// value that was accepted with caller-supplied limits.
+pub(super) fn validate_text(text: &str) -> JsonSerdeResult<()> {
+    let limits = crate::Limits {
+        max_depth: super::de::MAX_DEPTH,
+        max_document_bytes: u64::MAX,
+        max_token_bytes: usize::MAX,
+        ..crate::Limits::default()
+    };
+    super::from_str_with_limits::<de::IgnoredAny>(text, limits).map(|_| ())
+}
+
 impl<'a> RawValue<'a> {
     /// The JSON text.
     pub fn get(&self) -> &str {
@@ -60,12 +73,6 @@ impl<'a> RawValue<'a> {
         Ok(RawValue {
             json: Cow::Owned(json),
         })
-    }
-
-    pub(crate) fn borrowed(json: &'a str) -> Self {
-        Self {
-            json: Cow::Borrowed(json),
-        }
     }
 }
 
@@ -201,14 +208,16 @@ impl<'de> de::DeserializeSeed<'de> for RawText {
                 f.write_str("raw value")
             }
             fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> Result<RawValue<'de>, E> {
-                Ok(RawValue::borrowed(s))
-            }
-            fn visit_str<E: de::Error>(self, s: &str) -> Result<RawValue<'de>, E> {
+                validate_text(s).map_err(|_| E::custom("invalid raw JSON value"))?;
                 Ok(RawValue {
-                    json: Cow::Owned(String::from(s)),
+                    json: Cow::Borrowed(s),
                 })
             }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<RawValue<'de>, E> {
+                self.visit_string(String::from(s))
+            }
             fn visit_string<E: de::Error>(self, s: String) -> Result<RawValue<'de>, E> {
+                validate_text(&s).map_err(|_| E::custom("invalid raw JSON value"))?;
                 Ok(RawValue {
                     json: Cow::Owned(s),
                 })

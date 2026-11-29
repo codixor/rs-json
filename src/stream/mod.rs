@@ -259,6 +259,11 @@ impl<L: Lexer> PullParser<L> {
         &self.lexer
     }
 
+    #[cfg(feature = "serde")]
+    pub(crate) fn lexer_mut(&mut self) -> &mut L {
+        &mut self.lexer
+    }
+
     /// The innermost open container, if any.
     #[cfg(feature = "serde")]
     pub(crate) fn open_frame(&self) -> Option<crate::stack::Frame> {

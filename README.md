@@ -149,12 +149,9 @@ set of labels. Field and variant names, input values, custom error text and
 free-form type expectations are omitted from it. A custom decode error with
 recognized wording can select the same labels. Unrecognized or oversized
 messages yield `None`. `Display` and `Debug` preserve numeric position
-metadata. Since 0.6, `Display` and `JsonSerdeError::field()` also name a
-missing or duplicate field that the type declares ("missing field `auth`"),
-when the name is at most 64 identifier-like characters. Serde's derives pass
-that name from the type; a hand-written `Deserialize` that passes input text
-to `missing_field` would defeat this, so do not do that. Two errors that
-differ only in the field they name are no longer equal. On Serde decode errors,
+metadata and omit field names. For a missing or duplicate field, callers can
+use `JsonSerdeError::field()` to obtain a short identifier from the struct's
+declared field list. Standalone errors have no verified field name. On Serde decode errors,
 the backend reports these coordinates, and custom errors can supply them.
 
 ```rust
@@ -168,6 +165,7 @@ let error = rs_json::from_str::<Args>(r#"{"port": "demo"}"#).unwrap_err();
 assert_eq!(error.detail(), Some("invalid type: a string, expected u16"));
 let error = rs_json::from_str::<Args>("{}").unwrap_err();
 assert_eq!(error.detail(), Some("missing field"));
+assert_eq!(error.field(), Some("port"));
 ```
 
 I/O and limit errors have no detail. In 0.5, `JsonSerdeError::Serialize` and

@@ -43,13 +43,6 @@ impl<'a> SliceLexer<'a> {
             .unwrap_or_default()
     }
 
-    /// Byte range of the last token's content.
-    #[cfg(feature = "serde")]
-    pub(crate) fn content_range(&self) -> core::ops::Range<usize> {
-        let start = usize::try_from(self.span.start).unwrap_or(self.src.len());
-        start..start.saturating_add(self.span.len as usize)
-    }
-
     /// Current byte offset.
     pub fn offset(&self) -> usize {
         self.pos
