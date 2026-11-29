@@ -23,11 +23,17 @@ pub struct Detail(Option<Box<Labels>>);
 #[derive(Clone, PartialEq, Eq)]
 struct Labels {
     text: Cow<'static, str>,
-    field: Option<&'static str>,
+    field: Option<Field>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Field {
+    Candidate(&'static str),
+    Declared(&'static str),
 }
 
 impl Detail {
-    fn new(text: Cow<'static, str>, field: Option<&'static str>) -> Self {
+    fn new(text: Cow<'static, str>, field: Option<Field>) -> Self {
         Self(Some(Box::new(Labels { text, field })))
     }
 }
@@ -82,23 +88,38 @@ impl Detail {
         Self::new(Cow::Borrowed(label), None)
     }
 
-    /// A fixed label naming a field the type itself declares (never one
-    /// read from the input).
-    /// Serde derives pass the name from the type, but a hand-written impl
-    /// can pass any `'static` text, so only a short identifier-like name is
-    /// kept; anything else leaves the bare label.
+    // A Serde callback alone cannot establish provenance. Keep the candidate
+    // private until the enclosing struct confirms its declared spelling.
     pub(crate) fn declared(label: &'static str, field: &'static str) -> Self {
         let plain = !field.is_empty()
             && field.len() <= MAX_FIELD_CHARS
             && field.bytes().all(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@' | b'$')
             });
-        Self::new(Cow::Borrowed(label), plain.then_some(field))
+        Self::new(
+            Cow::Borrowed(label),
+            plain.then_some(Field::Candidate(field)),
+        )
     }
 
     /// The declared field name a missing- or duplicate-field error names.
     pub fn field(&self) -> Option<&'static str> {
-        self.0.as_ref().and_then(|labels| labels.field)
+        match self.0.as_deref()?.field {
+            Some(Field::Declared(field)) => Some(field),
+            _ => None,
+        }
+    }
+
+    pub(super) fn verify_field(&mut self, fields: &'static [&'static str]) {
+        if let Some(labels) = self.0.as_deref_mut()
+            && let Some(Field::Candidate(candidate)) = labels.field
+        {
+            labels.field = fields
+                .iter()
+                .copied()
+                .find(|&s| s == candidate)
+                .map(Field::Declared);
+        }
     }
 
     /// `invalid type: <kind>[, expected <label>]`. Only the kind of the

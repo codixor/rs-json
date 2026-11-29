@@ -30,7 +30,7 @@ mmap = ["std", "dep:rs-mmap"]                    # memory-mapped file input for 
 ndjson = ["dep:memchr"]                          # newline-delimited JSON splitting
 # Higher layers
 pointer = []                                     # streaming RFC 6901 JSON Pointer selection
-serde = ["std", "dep:serde", "dep:zmij", "dep:itoa"]                     # native Serde codec, Value, json!, RawValue
+serde = ["read", "dep:serde", "dep:zmij", "dep:itoa"]                     # native Serde codec, Value, json!, RawValue
 ld = ["serde"]                                   # JSON-LD + Google profile builders (from old rs-json)
 legacy = ["std"]                                      # `JsonItem` compatibility shim for rust-misc callers
 

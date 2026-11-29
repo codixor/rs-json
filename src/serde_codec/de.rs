@@ -5,13 +5,15 @@
 use super::raw::{RAW_TOKEN, RawAccess};
 use super::{Detail, JsonSerdeCategory, JsonSerdeError, JsonSerdeResult};
 use crate::lex::Lexer;
+use crate::lex::read::ReadLexer;
 use crate::lex::slice::SliceLexer;
 use crate::stack::Frame;
 use crate::stream::{Event, PullParser};
-use crate::{ErrorKind, Limits, Pos};
+use crate::{ErrorKind, Limits};
 use alloc::borrow::Cow;
 use core::marker::PhantomData;
 use serde::de::{self, Deserialize, DeserializeSeed, IntoDeserializer, Unexpected, Visitor};
+use std::io::Read;
 
 type Result<T> = JsonSerdeResult<T>;
 
@@ -31,12 +33,15 @@ fn capped(limits: Limits) -> Limits {
 /// Decode one value with `T::deserialize(&mut de)` and then call
 /// [`Deserializer::end`] to reject trailing input, or iterate over a
 /// sequence of whitespace-separated values with [`Deserializer::into_iter`].
-pub struct Deserializer<'de> {
-    src: &'de [u8],
+pub type Deserializer<'de> = Decoder<'de, SliceLexer<'de>>;
+
+/// Shared event decoder. Slice inputs can lend their bytes to Serde visitors.
+pub struct Decoder<'de, L: Lexer> {
+    src: Option<&'de [u8]>,
     // The whole input as text once it is known to be UTF-8, so string
     // content is sliced instead of validated again.
     text_src: Option<&'de str>,
-    parser: PullParser<SliceLexer<'de>>,
+    parser: PullParser<L>,
     peeked: Option<Event>,
     scratch: String,
 }
@@ -48,10 +53,6 @@ impl<'de> Deserializer<'de> {
     }
 
     /// Read a string with the default [`Limits`].
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "the name Rust JSON readers use"
-    )]
     pub fn from_str(src: &'de str) -> Self {
         Self::from_str_with_limits(src, Limits::default())
     }
@@ -78,7 +79,7 @@ impl<'de> Deserializer<'de> {
         limits: Limits,
     ) -> Self {
         Self {
-            src,
+            src: Some(src),
             text_src,
             parser: PullParser::new(lexer, capped(limits)),
             peeked: None,
@@ -91,25 +92,11 @@ impl<'de> Deserializer<'de> {
     /// # Errors
     /// Returns a syntax error for trailing characters.
     pub fn end(&mut self) -> Result<()> {
-        let mut event = self.next()?;
-        if event == Event::End {
-            event = self.next()?;
-        }
-        if event == Event::Eof {
-            Ok(())
-        } else {
-            let span = self.lexer().span();
-            let quote = u64::from(matches!(event, Event::Str { .. } | Event::Key { .. }));
-            Err(self.syntax_at(span.start.saturating_sub(quote), "trailing characters"))
-        }
+        self.end_document()
     }
 
     /// Decode a sequence of JSON values separated by optional whitespace,
     /// such as newline-delimited JSON.
-    #[expect(
-        clippy::should_implement_trait,
-        reason = "the name Rust JSON readers use"
-    )]
     pub fn into_iter<T: Deserialize<'de>>(self) -> StreamDeserializer<'de, T> {
         let Self {
             src,
@@ -130,8 +117,92 @@ impl<'de> Deserializer<'de> {
             output: PhantomData,
         }
     }
+}
 
-    fn lexer(&self) -> &SliceLexer<'de> {
+pub(super) fn from_reader<T: de::DeserializeOwned, R: Read>(
+    reader: R,
+    limits: Limits,
+) -> Result<T> {
+    let lexer = ReadLexer::new(reader, crate::config::BufConfig::default(), limits);
+    let mut de = Decoder {
+        src: None,
+        text_src: None,
+        parser: PullParser::new(lexer, capped(limits)),
+        peeked: None,
+        scratch: String::new(),
+    };
+    let value = T::deserialize(&mut de).map_err(|error| de.fix(error))?;
+    de.end_document()?;
+    Ok(value)
+}
+
+pub(super) trait Input: Lexer {
+    fn cursor(&self) -> u64;
+    fn integral(&self) -> bool;
+    fn start_capture(&mut self, _event: Event) {}
+    fn take_capture(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+impl Input for SliceLexer<'_> {
+    fn cursor(&self) -> u64 {
+        self.offset() as u64
+    }
+    fn integral(&self) -> bool {
+        self.number_is_integer()
+    }
+}
+
+impl<R: Read> Input for ReadLexer<R> {
+    fn cursor(&self) -> u64 {
+        self.offset()
+    }
+    fn integral(&self) -> bool {
+        !self
+            .content()
+            .iter()
+            .any(|b| matches!(b, b'.' | b'e' | b'E'))
+    }
+    fn start_capture(&mut self, first: Event) {
+        // The first token was peeked before capture began. Preserve its exact lexical form.
+        let prefix = match first {
+            Event::ArrayStart => vec![b'['],
+            Event::ObjectStart => vec![b'{'],
+            Event::Str { .. } => [b"\"".as_slice(), self.content(), b"\""].concat(),
+            Event::Num => self.content().to_vec(),
+            Event::Bool(true) => b"true".to_vec(),
+            Event::Bool(false) => b"false".to_vec(),
+            Event::Null => b"null".to_vec(),
+            _ => Vec::new(),
+        };
+        self.begin_raw(prefix);
+    }
+    fn take_capture(&mut self) -> Option<Vec<u8>> {
+        self.finish_raw()
+    }
+}
+
+#[allow(
+    private_bounds,
+    reason = "only the concrete slice alias exposes public methods"
+)]
+impl<'de, L: Input> Decoder<'de, L> {
+    fn end_document(&mut self) -> Result<()> {
+        let mut event = self.next()?;
+        if event == Event::End {
+            event = self.next()?;
+        }
+        if event == Event::Eof {
+            Ok(())
+        } else {
+            let span = self.lexer().span();
+            let quote = u64::from(matches!(event, Event::Str { .. } | Event::Key { .. }));
+            Err(self.syntax_at(span.start.saturating_sub(quote), "trailing characters"))
+        }
+    }
+
+    fn lexer(&self) -> &L {
         self.parser.lexer()
     }
 
@@ -187,14 +258,14 @@ impl<'de> Deserializer<'de> {
     }
 
     fn here(&self) -> (usize, usize) {
-        let pos = Pos::resolve(self.src, self.lexer().offset() as u64);
+        let pos = self.lexer().position(self.lexer().cursor());
         // The column of the last byte read.
         (pos.line as usize, (pos.col as usize).saturating_sub(1))
     }
 
     /// A syntax error at the byte at `offset`.
     fn syntax_at(&self, offset: u64, label: &'static str) -> JsonSerdeError {
-        let pos = Pos::resolve(self.src, offset);
+        let pos = self.lexer().position(offset);
         JsonSerdeError::Deserialize {
             category: JsonSerdeCategory::Syntax,
             line: pos.line as usize,
@@ -223,37 +294,31 @@ impl<'de> Deserializer<'de> {
         error
     }
 
-    // The last token's content as text with the input lifetime.
-    fn content_str(&self) -> Result<&'de str> {
-        if let Some(text) = self
-            .text_src
-            .and_then(|src| src.get(self.lexer().content_range()))
-        {
-            return Ok(text);
-        }
-        simdutf8::basic::from_utf8(self.lexer().content_a())
-            .map_err(|_| self.fixed_syntax("invalid string"))
-    }
-
-    fn text(&mut self, escaped: bool) -> Result<Cow<'de, str>> {
-        let text = self.content_str()?;
-        if escaped {
-            Ok(Cow::Owned(crate::unescape::unescape(text)))
-        } else {
-            Ok(Cow::Borrowed(text))
-        }
-    }
-
-    // Borrowed text, or the decoded text in the scratch buffer.
+    // Borrow unescaped slice strings for 'de; reader strings last until the next refill.
     fn text_ref(&mut self, escaped: bool) -> Result<Text<'de, '_>> {
-        let text = self.content_str()?;
-        if escaped {
-            self.scratch.clear();
-            crate::unescape::unescape_into(text, &mut self.scratch);
-            Ok(Text::Copied(&self.scratch))
-        } else {
-            Ok(Text::Borrowed(text))
+        let lexer = self.parser.lexer();
+        let span = lexer.span();
+        let start = usize::try_from(span.start).unwrap_or(usize::MAX);
+        let range = start..start.saturating_add(span.len as usize);
+        let borrowed = self
+            .text_src
+            .and_then(|s| s.get(range.clone()))
+            .or_else(|| {
+                let bytes = self.src?.get(range)?;
+                core::str::from_utf8(bytes).ok()
+            });
+        let text = match borrowed {
+            Some(text) if !escaped => return Ok(Text::Borrowed(text)),
+            Some(text) => text,
+            None => core::str::from_utf8(lexer.content())
+                .map_err(|_| self.fixed_syntax("invalid string"))?,
+        };
+        if !escaped {
+            return Ok(Text::Copied(text));
         }
+        self.scratch.clear();
+        crate::unescape::unescape_into(text, &mut self.scratch);
+        Ok(Text::Copied(&self.scratch))
     }
 
     fn visit_text<V: Visitor<'de>>(&mut self, escaped: bool, visitor: V) -> Result<V::Value> {
@@ -265,8 +330,8 @@ impl<'de> Deserializer<'de> {
 
     fn visit_number<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
         let lexer = self.lexer();
-        let raw = lexer.content_a();
-        if lexer.number_is_integer() {
+        let raw = lexer.content();
+        if lexer.integral() {
             if raw.first() == Some(&b'-') {
                 if raw == b"-0" {
                     return visitor.visit_f64(-0.0);
@@ -309,10 +374,10 @@ impl<'de> Deserializer<'de> {
         }
         self.next()?;
         let lexer = self.lexer();
-        if !lexer.number_is_integer() {
+        if !lexer.integral() {
             return self.visit_number(visitor);
         }
-        let text = core::str::from_utf8(lexer.content_a()).unwrap_or_default();
+        let text = core::str::from_utf8(lexer.content()).unwrap_or_default();
         if signed {
             text.parse::<i128>()
                 .map_err(|_| Self::out_of_range())
@@ -332,20 +397,14 @@ impl<'de> Deserializer<'de> {
             return self.any(visitor);
         }
         self.next()?;
-        let lexer = self.lexer();
-        let fits_64 = lexer.number_is_integer()
-            && (crate::num::parse_u64(lexer.content_a()).is_some()
-                || crate::num::parse_i64(lexer.content_a()).is_some());
-        if !fits_64 {
-            let wide = core::str::from_utf8(lexer.content_a())
-                .ok()
-                .and_then(|s| s.parse::<f64>().ok());
-            #[expect(clippy::cast_possible_truncation, reason = "the range is checked")]
-            if wide.is_some_and(|f| f.is_finite() && (f as f32).is_infinite()) {
-                return Err(Self::out_of_range());
-            }
-        }
-        self.visit_number(visitor)
+        let text =
+            core::str::from_utf8(self.lexer().content()).map_err(|_| Self::out_of_range())?;
+        let value = text
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .ok_or_else(Self::out_of_range)?;
+        visitor.visit_f32(value)
     }
 
     // Strings and identifiers accept only a string token, as `serde_json` does.
@@ -395,16 +454,25 @@ impl<'de> Deserializer<'de> {
         let span = self.lexer().span();
         let quote = u64::from(matches!(first, Event::Str { .. }));
         let start = usize::try_from(span.start.saturating_sub(quote)).unwrap_or(usize::MAX);
+        self.parser.lexer_mut().start_capture(first);
         self.skip()?;
-        let end = self.lexer().offset();
-        let text = self
-            .src
-            .get(start..end)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .ok_or_else(|| self.fixed_syntax("invalid string"))?;
-        visitor.visit_map(RawAccess {
-            text: Some(Cow::Borrowed(text)),
-        })
+        let text = if let Some(src) = self.src {
+            let end = usize::try_from(self.lexer().cursor()).unwrap_or(usize::MAX);
+            let text = src
+                .get(start..end)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .ok_or_else(|| self.fixed_syntax("invalid string"))?;
+            Cow::Borrowed(text)
+        } else {
+            let text = self
+                .parser
+                .lexer_mut()
+                .take_capture()
+                .and_then(|v| String::from_utf8(v).ok())
+                .ok_or_else(|| self.fixed_syntax("invalid string"))?;
+            Cow::Owned(text)
+        };
+        visitor.visit_map(RawAccess { text: Some(text) })
     }
 
     fn end_container<T>(&mut self, value: T, close: Event) -> Result<T> {
@@ -431,7 +499,7 @@ impl<'de> Deserializer<'de> {
             }
             Event::Eof => Err(self.syntax(crate::Error {
                 kind: ErrorKind::UnexpectedEof,
-                pos: Pos::resolve(self.src, self.src.len() as u64),
+                pos: self.lexer().position(self.lexer().cursor()),
             })),
             _ => Err(self.fixed_syntax("expected value")),
         }
@@ -462,7 +530,7 @@ macro_rules! forward_to_any {
     )*};
 }
 
-impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
+impl<'de, L: Input> de::Deserializer<'de> for &mut Decoder<'de, L> {
     type Error = JsonSerdeError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -527,23 +595,21 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     fn deserialize_struct<V: Visitor<'de>>(
         self,
         _: &'static str,
-        _: &'static [&'static str],
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
         self.deserialize_any(visitor)
+            .map_err(|error| error.verify_field(fields))
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         let result = match self.peek()? {
             Event::Str { escaped } => {
                 self.next()?;
-                if escaped {
-                    match self.text(true)? {
-                        Cow::Owned(s) => visitor.visit_byte_buf(s.into_bytes()),
-                        Cow::Borrowed(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
-                    }
-                } else {
-                    visitor.visit_borrowed_bytes(self.lexer().content_a())
+                match self.text_ref(escaped)? {
+                    Text::Borrowed(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
+                    Text::Copied(s) if escaped => visitor.visit_byte_buf(s.as_bytes().to_vec()),
+                    Text::Copied(s) => visitor.visit_bytes(s.as_bytes()),
                 }
             }
             _ => self.any(visitor),
@@ -607,11 +673,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     }
 }
 
-struct Seq<'a, 'de> {
-    de: &'a mut Deserializer<'de>,
+struct Seq<'a, 'de, L: Input> {
+    de: &'a mut Decoder<'de, L>,
 }
 
-impl<'de> de::SeqAccess<'de> for Seq<'_, 'de> {
+impl<'de, L: Input> de::SeqAccess<'de> for Seq<'_, 'de, L> {
     type Error = JsonSerdeError;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
@@ -622,11 +688,11 @@ impl<'de> de::SeqAccess<'de> for Seq<'_, 'de> {
     }
 }
 
-struct Map<'a, 'de> {
-    de: &'a mut Deserializer<'de>,
+struct Map<'a, 'de, L: Input> {
+    de: &'a mut Decoder<'de, L>,
 }
 
-impl<'de> de::MapAccess<'de> for Map<'_, 'de> {
+impl<'de, L: Input> de::MapAccess<'de> for Map<'_, 'de, L> {
     type Error = JsonSerdeError;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
@@ -643,11 +709,11 @@ impl<'de> de::MapAccess<'de> for Map<'_, 'de> {
 
 /// An object key. Keys are strings, but decode into numbers and booleans
 /// when the target asks for one.
-struct MapKey<'a, 'de> {
-    de: &'a mut Deserializer<'de>,
+struct MapKey<'a, 'de, L: Input> {
+    de: &'a mut Decoder<'de, L>,
 }
 
-impl<'de> MapKey<'_, 'de> {
+impl<'de, L: Input> MapKey<'_, 'de, L> {
     fn escaped(&mut self) -> Result<bool> {
         match self.de.next()? {
             Event::Key { escaped } => Ok(escaped),
@@ -729,7 +795,7 @@ macro_rules! parse_key {
 }
 pub(crate) use parse_key;
 
-impl<'de> de::Deserializer<'de> for MapKey<'_, 'de> {
+impl<'de, L: Input> de::Deserializer<'de> for MapKey<'_, 'de, L> {
     type Error = JsonSerdeError;
 
     fn deserialize_any<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value> {
@@ -786,11 +852,11 @@ impl<'de> de::Deserializer<'de> for MapKey<'_, 'de> {
 }
 
 /// A variant given as a bare string.
-struct UnitOnly<'a, 'de> {
-    de: &'a mut Deserializer<'de>,
+struct UnitOnly<'a, 'de, L: Input> {
+    de: &'a mut Decoder<'de, L>,
 }
 
-impl<'de> de::EnumAccess<'de> for UnitOnly<'_, 'de> {
+impl<'de, L: Input> de::EnumAccess<'de> for UnitOnly<'_, 'de, L> {
     type Error = JsonSerdeError;
     type Variant = Self;
 
@@ -800,7 +866,7 @@ impl<'de> de::EnumAccess<'de> for UnitOnly<'_, 'de> {
     }
 }
 
-impl<'de> de::VariantAccess<'de> for UnitOnly<'_, 'de> {
+impl<'de, L: Input> de::VariantAccess<'de> for UnitOnly<'_, 'de, L> {
     type Error = JsonSerdeError;
 
     fn unit_variant(self) -> Result<()> {
@@ -828,11 +894,11 @@ impl<'de> de::VariantAccess<'de> for UnitOnly<'_, 'de> {
 }
 
 /// A variant given as `{"Name": content}`.
-struct Variant<'a, 'de> {
-    de: &'a mut Deserializer<'de>,
+struct Variant<'a, 'de, L: Input> {
+    de: &'a mut Decoder<'de, L>,
 }
 
-impl<'de> de::EnumAccess<'de> for Variant<'_, 'de> {
+impl<'de, L: Input> de::EnumAccess<'de> for Variant<'_, 'de, L> {
     type Error = JsonSerdeError;
     type Variant = Self;
 
@@ -842,7 +908,7 @@ impl<'de> de::EnumAccess<'de> for Variant<'_, 'de> {
     }
 }
 
-impl<'de> de::VariantAccess<'de> for Variant<'_, 'de> {
+impl<'de, L: Input> de::VariantAccess<'de> for Variant<'_, 'de, L> {
     type Error = JsonSerdeError;
 
     fn unit_variant(self) -> Result<()> {
@@ -859,10 +925,10 @@ impl<'de> de::VariantAccess<'de> for Variant<'_, 'de> {
 
     fn struct_variant<V: Visitor<'de>>(
         self,
-        _: &'static [&'static str],
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        de::Deserializer::deserialize_map(&mut *self.de, visitor)
+        de::Deserializer::deserialize_struct(&mut *self.de, "", fields, visitor)
     }
 }
 
@@ -873,7 +939,7 @@ fn is_scalar(event: Event) -> bool {
 impl Deserializer<'_> {
     fn at_delimiter(&self) -> bool {
         matches!(
-            self.src.get(self.lexer().offset()),
+            self.src.and_then(|src| src.get(self.lexer().offset())),
             None | Some(
                 b' ' | b'\n' | b'\t' | b'\r' | b'"' | b'[' | b']' | b'{' | b'}' | b',' | b':'
             )

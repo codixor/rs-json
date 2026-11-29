@@ -118,15 +118,35 @@ impl IntoDeserializer<'_, JsonSerdeError> for Value {
     }
 }
 
-fn visit_array<'de, V: Visitor<'de>>(items: Vec<Value>, visitor: V) -> Result<V::Value> {
+impl<'de> IntoDeserializer<'de, JsonSerdeError> for &'de Value {
+    type Deserializer = Self;
+    fn into_deserializer(self) -> Self {
+        self
+    }
+}
+
+fn visit_array<'de, I, V>(items: I, visitor: V) -> Result<V::Value>
+where
+    I: IntoIterator,
+    I::Item: IntoDeserializer<'de, JsonSerdeError>,
+    V: Visitor<'de>,
+{
     let mut seq = SeqDeserializer::new(items.into_iter());
     let value = visitor.visit_seq(&mut seq)?;
     seq.end()?;
     Ok(value)
 }
 
-fn visit_object<'de, V: Visitor<'de>>(map: Map<String, Value>, visitor: V) -> Result<V::Value> {
-    let mut access = MapDeserializer::new(map.into_iter().map(|(k, v)| (ObjectKey(k), v)));
+fn visit_object<'de, K, T, V>(
+    items: impl IntoIterator<Item = (K, T)>,
+    visitor: V,
+) -> Result<V::Value>
+where
+    K: Into<Cow<'de, str>>,
+    T: IntoDeserializer<'de, JsonSerdeError>,
+    V: Visitor<'de>,
+{
+    let mut access = MapDeserializer::new(items.into_iter().map(|(k, v)| (ObjectKey(k.into()), v)));
     let value = visitor.visit_map(&mut access)?;
     access.end()?;
     Ok(value)
@@ -178,14 +198,14 @@ impl<'de> de::Deserializer<'de> for Value {
     ) -> Result<V::Value> {
         match self {
             Value::String(variant) => visitor.visit_enum(EnumDeserializer {
-                variant,
-                value: None,
+                variant: Cow::Owned(variant),
+                value: None::<Value>,
             }),
             Value::Object(map) => {
                 let mut entries = map.into_iter();
                 match (entries.next(), entries.next()) {
                     (Some((variant, value)), None) => visitor.visit_enum(EnumDeserializer {
-                        variant,
+                        variant: Cow::Owned(variant),
                         value: Some(value),
                     }),
                     _ => Err(de::Error::invalid_value(
@@ -220,31 +240,76 @@ impl<'de> de::Deserializer<'de> for Value {
         visitor.visit_unit()
     }
 
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        self.deserialize_any(visitor)
+            .map_err(|e| e.verify_field(fields))
+    }
+
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
-        unit unit_struct seq tuple tuple_struct map struct identifier
+        unit unit_struct seq tuple tuple_struct map identifier
     }
 }
 
-/// Deserialize from a borrowed value by decoding a copy.
-impl<'de> de::Deserializer<'de> for &Value {
+/// Borrow keys, strings and children directly from the existing value.
+impl<'de> de::Deserializer<'de> for &'de Value {
     type Error = JsonSerdeError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.clone().deserialize_any(visitor)
+        match self {
+            Value::Null => visitor.visit_unit(),
+            Value::Bool(b) => visitor.visit_bool(*b),
+            Value::Number(n) => match n.0 {
+                N::PosInt(u) => visitor.visit_u64(u),
+                N::NegInt(i) => visitor.visit_i64(i),
+                N::Float(f) => visitor.visit_f64(f),
+            },
+            Value::String(s) => visitor.visit_borrowed_str(s),
+            Value::Array(items) => visit_array(items, visitor),
+            Value::Object(map) => visit_object(map.iter().map(|(k, v)| (k.as_str(), v)), visitor),
+        }
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.clone().deserialize_option(visitor)
+        match self {
+            Value::Null => visitor.visit_none(),
+            other => visitor.visit_some(other),
+        }
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
         self,
-        name: &'static str,
-        variants: &'static [&'static str],
+        _: &'static str,
+        _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        self.clone().deserialize_enum(name, variants, visitor)
+        match self {
+            Value::String(name) => {
+                visitor.visit_enum(de::value::BorrowedStrDeserializer::new(name))
+            }
+            Value::Object(map) => {
+                let mut entries = map.iter();
+                match (entries.next(), entries.next()) {
+                    (Some((name, value)), None) => visitor.visit_enum(EnumDeserializer {
+                        variant: Cow::Borrowed(name),
+                        value: Some(value),
+                    }),
+                    _ => Err(de::Error::invalid_value(
+                        Unexpected::Map,
+                        &"map with a single key",
+                    )),
+                }
+            }
+            other => Err(de::Error::invalid_type(
+                other.unexpected(),
+                &"string or map",
+            )),
+        }
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -252,42 +317,60 @@ impl<'de> de::Deserializer<'de> for &Value {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value> {
-        self.clone().deserialize_newtype_struct(name, visitor)
+        if name == RAW_TOKEN {
+            return visitor.visit_map(RawAccess {
+                text: Some(Cow::Owned(super::to_string(self)?)),
+            });
+        }
+        visitor.visit_newtype_struct(self)
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         visitor.visit_unit()
     }
 
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        self.deserialize_any(visitor)
+            .map_err(|e| e.verify_field(fields))
+    }
+
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
-        unit unit_struct seq tuple tuple_struct map struct identifier
+        unit unit_struct seq tuple tuple_struct map identifier
     }
 }
 
 /// An object key from a [`Value`]: a string that decodes into a number or
 /// boolean when the target asks for one.
-struct ObjectKey(String);
+struct ObjectKey<'de>(Cow<'de, str>);
 
-impl ObjectKey {
+impl ObjectKey<'_> {
     #[expect(clippy::unnecessary_wraps, reason = "shares the key parsing macro")]
     fn key(&mut self) -> Result<&str> {
         Ok(&self.0)
     }
 }
 
-impl IntoDeserializer<'_, JsonSerdeError> for ObjectKey {
+impl<'de> IntoDeserializer<'de, JsonSerdeError> for ObjectKey<'de> {
     type Deserializer = Self;
     fn into_deserializer(self) -> Self {
         self
     }
 }
 
-impl<'de> de::Deserializer<'de> for ObjectKey {
+impl<'de> de::Deserializer<'de> for ObjectKey<'de> {
     type Error = JsonSerdeError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_string(self.0)
+        match self.0 {
+            Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+            Cow::Owned(s) => visitor.visit_string(s),
+        }
     }
 
     parse_key! {
@@ -324,9 +407,10 @@ impl<'de> de::Deserializer<'de> for ObjectKey {
         _: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        visitor.visit_enum(IntoDeserializer::<JsonSerdeError>::into_deserializer(
-            self.0,
-        ))
+        match self.0 {
+            Cow::Borrowed(s) => visitor.visit_enum(de::value::BorrowedStrDeserializer::new(s)),
+            Cow::Owned(s) => visitor.visit_enum(de::value::StringDeserializer::new(s)),
+        }
     }
 
     serde::forward_to_deserialize_any! {
@@ -335,41 +419,47 @@ impl<'de> de::Deserializer<'de> for ObjectKey {
     }
 }
 
-struct EnumDeserializer {
-    variant: String,
-    value: Option<Value>,
+struct EnumDeserializer<'de, T> {
+    variant: Cow<'de, str>,
+    value: Option<T>,
 }
 
-impl<'de> de::EnumAccess<'de> for EnumDeserializer {
+impl<'de, T: de::Deserializer<'de, Error = JsonSerdeError> + std::borrow::Borrow<Value>>
+    de::EnumAccess<'de> for EnumDeserializer<'de, T>
+{
     type Error = JsonSerdeError;
-    type Variant = VariantDeserializer;
+    type Variant = VariantDeserializer<T>;
 
-    fn variant_seed<V: DeserializeSeed<'de>>(
-        self,
-        seed: V,
-    ) -> Result<(V::Value, VariantDeserializer)> {
-        let variant = seed.deserialize(IntoDeserializer::<JsonSerdeError>::into_deserializer(
-            self.variant,
-        ))?;
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant)> {
+        let variant = match self.variant {
+            Cow::Borrowed(s) => {
+                seed.deserialize(de::value::BorrowedStrDeserializer::<JsonSerdeError>::new(s))?
+            }
+            Cow::Owned(s) => {
+                seed.deserialize(de::value::StringDeserializer::<JsonSerdeError>::new(s))?
+            }
+        };
         Ok((variant, VariantDeserializer { value: self.value }))
     }
 }
 
-struct VariantDeserializer {
-    value: Option<Value>,
+struct VariantDeserializer<T> {
+    value: Option<T>,
 }
 
-impl<'de> de::VariantAccess<'de> for VariantDeserializer {
+impl<'de, T: de::Deserializer<'de, Error = JsonSerdeError> + std::borrow::Borrow<Value>>
+    de::VariantAccess<'de> for VariantDeserializer<T>
+{
     type Error = JsonSerdeError;
 
     fn unit_variant(self) -> Result<()> {
-        match self.value {
+        match self.value.as_ref().map(std::borrow::Borrow::borrow) {
             None | Some(Value::Null) => Ok(()),
             Some(other) => Err(de::Error::invalid_type(other.unexpected(), &"unit variant")),
         }
     }
 
-    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
+    fn newtype_variant_seed<S: DeserializeSeed<'de>>(self, seed: S) -> Result<S::Value> {
         match self.value {
             Some(value) => seed.deserialize(value),
             None => Err(de::Error::invalid_type(
@@ -381,9 +471,9 @@ impl<'de> de::VariantAccess<'de> for VariantDeserializer {
 
     fn tuple_variant<V: Visitor<'de>>(self, _: usize, visitor: V) -> Result<V::Value> {
         match self.value {
-            Some(Value::Array(items)) => visit_array(items, visitor),
+            Some(value) if value.borrow().is_array() => value.deserialize_seq(visitor),
             Some(other) => Err(de::Error::invalid_type(
-                other.unexpected(),
+                other.borrow().unexpected(),
                 &"tuple variant",
             )),
             None => Err(de::Error::invalid_type(
@@ -395,14 +485,15 @@ impl<'de> de::VariantAccess<'de> for VariantDeserializer {
 
     fn struct_variant<V: Visitor<'de>>(
         self,
-        _: &'static [&'static str],
+        fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
         match self.value {
-            Some(Value::Object(map)) => visit_object(map, visitor),
-            Some(Value::Array(items)) => visit_array(items, visitor),
+            Some(value) if value.borrow().is_object() || value.borrow().is_array() => {
+                value.deserialize_struct("", fields, visitor)
+            }
             Some(other) => Err(de::Error::invalid_type(
-                other.unexpected(),
+                other.borrow().unexpected(),
                 &"struct variant",
             )),
             None => Err(de::Error::invalid_type(

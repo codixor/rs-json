@@ -29,6 +29,8 @@ pub struct ReadLexer<R: Read> {
     segment: Option<usize>,
     limit_end: u64,
     spill: Vec<u8>,
+    #[cfg(feature = "serde")]
+    raw_capture: Option<Vec<u8>>,
     local_content: Range<usize>,
 }
 
@@ -58,6 +60,8 @@ impl<R: Read> ReadLexer<R> {
             segment: None,
             limit_end: u64::MAX,
             spill: Vec::new(),
+            #[cfg(feature = "serde")]
+            raw_capture: None,
             local_content: 0..0,
         }
     }
@@ -141,6 +145,10 @@ impl<R: Read> ReadLexer<R> {
             } else {
                 self.pos.col = self.pos.col.saturating_add(saturate_u32(len));
             }
+            #[cfg(feature = "serde")]
+            if let Some(raw) = &mut self.raw_capture {
+                raw.extend_from_slice(whitespace);
+            }
             self.head += len;
             self.pos.offset += len as u64;
         }
@@ -167,7 +175,17 @@ impl<R: Read> ReadLexer<R> {
         Ok(buf.get(..budget).unwrap_or(buf))
     }
 
-    fn offset(&self) -> u64 {
+    #[cfg(feature = "serde")]
+    pub(crate) fn begin_raw(&mut self, prefix: Vec<u8>) {
+        self.raw_capture = Some(prefix);
+    }
+
+    #[cfg(feature = "serde")]
+    pub(crate) fn finish_raw(&mut self) -> Option<Vec<u8>> {
+        self.raw_capture.take()
+    }
+
+    pub(crate) fn offset(&self) -> u64 {
         self.pos.offset
     }
 
@@ -175,6 +193,14 @@ impl<R: Read> ReadLexer<R> {
         let end = self.limit_end.min(self.document_end);
         if len as u64 > end - self.pos.offset {
             return Err(self.error(end, ErrorKind::SizeLimit));
+        }
+        #[cfg(feature = "serde")]
+        if let Some(raw) = &mut self.raw_capture {
+            raw.extend_from_slice(
+                self.buf
+                    .get(self.head..self.head + len)
+                    .expect("consumed range"),
+            );
         }
         self.head += len;
         self.pos.offset += len as u64;

@@ -77,6 +77,13 @@ pub enum JsonSerdeError {
 }
 
 impl JsonSerdeError {
+    fn verify_field(mut self, fields: &'static [&'static str]) -> Self {
+        if let Self::Deserialize { detail, .. } = &mut self {
+            detail.verify_field(fields);
+        }
+        self
+    }
+
     /// Diagnostic text assembled exclusively from fixed codec labels, such as
     /// "missing field" or "invalid type: a string, expected u16". Field and
     /// variant names, input values and free-form expectations are omitted.
@@ -89,8 +96,8 @@ impl JsonSerdeError {
         }
     }
 
-    /// The declared field a missing- or duplicate-field error names: a
-    /// short identifier-like name from the type, never input text.
+    /// A missing or duplicate field verified against the struct's declared
+    /// field list. Standalone errors and unrecognized names return `None`.
     pub fn field(&self) -> Option<&'static str> {
         match self {
             Self::Serialize { detail, .. } | Self::Deserialize { detail, .. } => detail.field(),
@@ -134,10 +141,8 @@ impl fmt::Display for JsonSerdeError {
                 category, detail, ..
             } => {
                 write!(f, "failed to deserialize JSON ({category:?})")?;
-                // Only a missing or duplicate field the type declares is
-                // named; every other detail stays behind `detail()`.
-                if let (Some(label), Some(field)) = (detail.as_str(), detail.field()) {
-                    write!(f, ": {label} `{field}`")?;
+                if let Some(label @ ("missing field" | "duplicate field")) = detail.as_str() {
+                    write!(f, ": {label}")?;
                 }
                 if let Some((line, column)) = self.position() {
                     write!(f, " at line {line} column {column}")?;
@@ -363,9 +368,6 @@ pub fn from_str_with_limits<'de, T: Deserialize<'de>>(
     decode(Deserializer::from_str_with_limits(source, limits))
 }
 
-/// Longest escape (`\uXXXX\uXXXX`) plus a 4-byte UTF-8 sequence.
-const READ_MARGIN: u64 = 16;
-
 /// Deserialize a value from a reader.
 ///
 /// # Errors
@@ -375,8 +377,7 @@ pub fn from_reader<T: DeserializeOwned, R: Read>(reader: R) -> JsonSerdeResult<T
     from_reader_with_limits(reader, Limits::default())
 }
 
-/// Decode a reader within inclusive bounds. The reader is read into memory,
-/// at most `max_document_bytes` of it, and then decoded as a slice.
+/// Decode incrementally from a bounded read buffer, enforcing limits as tokens arrive.
 ///
 /// # Errors
 /// Returns a limit, I/O or codec diagnostic.
@@ -384,20 +385,7 @@ pub fn from_reader_with_limits<T: DeserializeOwned, R: Read>(
     reader: R,
     limits: Limits,
 ) -> JsonSerdeResult<T> {
-    let mut buf = Vec::new();
-    reader
-        .take(limits.max_document_bytes.saturating_add(READ_MARGIN))
-        .read_to_end(&mut buf)
-        .map_err(|_| JsonSerdeError::Deserialize {
-            category: JsonSerdeCategory::Io,
-            line: 0,
-            column: 0,
-            detail: Detail::NONE,
-        })?;
-    // A few bytes past the bound are kept, so a token, escape or UTF-8
-    // sequence that crosses it is still complete and the slice parser
-    // reports the first exceeded limit where it would for the whole input.
-    from_slice_with_limits(&buf, limits)
+    de::from_reader(reader, limits)
 }
 
 /// Convert a [`JsonValue`] into a typed value.
