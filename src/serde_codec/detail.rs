@@ -16,7 +16,21 @@ const MAX_FIELD_CHARS: usize = 64;
 /// for a missing or duplicate field, the field name the type declares.
 /// Its `Debug` representation indicates only whether a detail is present.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct Detail(Option<Cow<'static, str>>, Option<&'static str>);
+pub struct Detail(Option<Box<Labels>>);
+
+// Boxed so an error stays small: `Result`s carrying it sit in many async
+// state machines, and an error is the rare path.
+#[derive(Clone, PartialEq, Eq)]
+struct Labels {
+    text: Cow<'static, str>,
+    field: Option<&'static str>,
+}
+
+impl Detail {
+    fn new(text: Cow<'static, str>, field: Option<&'static str>) -> Self {
+        Self(Some(Box::new(Labels { text, field })))
+    }
+}
 
 const NUMBER_RANGE: &str = "number out of range";
 const EXPECTATIONS: &[&str] = &[
@@ -52,11 +66,11 @@ fn lookup(message: &str, labels: &[&'static str]) -> Option<&'static str> {
 
 impl Detail {
     /// No detail.
-    pub const NONE: Self = Self(None, None);
+    pub const NONE: Self = Self(None);
 
     /// The diagnostic labels, if any.
     pub fn as_str(&self) -> Option<&str> {
-        self.0.as_deref()
+        self.0.as_ref().map(|labels| &*labels.text)
     }
 
     pub(crate) fn decode_number() -> Self {
@@ -65,7 +79,7 @@ impl Detail {
 
     /// A fixed label.
     pub(crate) fn fixed(label: &'static str) -> Self {
-        Self(Some(Cow::Borrowed(label)), None)
+        Self::new(Cow::Borrowed(label), None)
     }
 
     /// A fixed label naming a field the type itself declares (never one
@@ -79,12 +93,12 @@ impl Detail {
             && field.bytes().all(|b| {
                 b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@' | b'$')
             });
-        Self(Some(Cow::Borrowed(label)), plain.then_some(field))
+        Self::new(Cow::Borrowed(label), plain.then_some(field))
     }
 
     /// The declared field name a missing- or duplicate-field error names.
     pub fn field(&self) -> Option<&'static str> {
-        self.1
+        self.0.as_ref().and_then(|labels| labels.field)
     }
 
     /// `invalid type: <kind>[, expected <label>]`. Only the kind of the
@@ -98,11 +112,11 @@ impl Detail {
         let mut scratch = [0; MAX_DETAIL_CHARS];
         let label = bounded(&mut scratch, format_args!("{expected}"))
             .and_then(|text| lookup(text, EXPECTATIONS));
-        Self(
-            Some(Cow::Owned(match label {
+        Self::new(
+            Cow::Owned(match label {
                 Some(label) => format!("{prefix}{kind}, expected {label}"),
                 None => format!("{prefix}{kind}"),
-            })),
+            }),
             None,
         )
     }
@@ -123,7 +137,7 @@ impl Detail {
                     Some(label) => format!("{prefix}{kind}, expected {label}"),
                     None => format!("{prefix}{kind}"),
                 };
-                return Self(Some(Cow::Owned(detail)), None);
+                return Self::new(Cow::Owned(detail), None);
             }
         }
         if message == NUMBER_RANGE {

@@ -641,3 +641,14 @@ fn only_plain_declared_names_are_named() {
     assert_eq!(error.field(), Some("auth"));
     assert!(error.to_string().contains("missing field `auth`"));
 }
+
+#[test]
+fn errors_stay_small() {
+    // Results carrying the error sit in callers' async state machines.
+    assert!(
+        size_of::<rs_json::JsonSerdeError>() <= 32,
+        "{}",
+        size_of::<rs_json::JsonSerdeError>()
+    );
+    assert_eq!(size_of::<rs_json::JsonSerdeDetail>(), size_of::<usize>());
+}
