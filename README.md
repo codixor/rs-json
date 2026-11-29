@@ -148,7 +148,9 @@ mismatch, or a JSON grammar error. Every word comes from a fixed set of labels.
 Field and variant names, input values, custom error text and free-form type
 expectations are omitted. A custom decode error with recognized wording can
 select the same labels. Unrecognized or oversized messages yield `None`.
-`Display` and `Debug` preserve numeric position metadata. On Serde decode errors,
+`Display` and `Debug` preserve numeric position metadata, and `Display` names a
+missing or duplicate field the type declares ("missing field `auth`"); its
+`detail()` stays the bare label and `JsonSerdeDetail::field()` returns the name. On Serde decode errors,
 the backend reports these coordinates, and custom errors can supply them.
 
 ```rust

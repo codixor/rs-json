@@ -120,8 +120,15 @@ impl fmt::Display for JsonSerdeError {
                 "JSON limit exceeded at line {} column {} (byte {})",
                 pos.line, pos.col, pos.offset
             ),
-            Self::Deserialize { category, .. } => {
+            Self::Deserialize {
+                category, detail, ..
+            } => {
                 write!(f, "failed to deserialize JSON ({category:?})")?;
+                // Only a missing or duplicate field the type declares is
+                // named; every other detail stays behind `detail()`.
+                if let (Some(label), Some(field)) = (detail.as_str(), detail.field()) {
+                    write!(f, ": {label} `{field}`")?;
+                }
                 if let Some((line, column)) = self.position() {
                     write!(f, " at line {line} column {column}")?;
                 }
@@ -196,12 +203,12 @@ impl serde::de::Error for JsonSerdeError {
         data_error(Detail::fixed("unknown field"))
     }
 
-    fn missing_field(_: &'static str) -> Self {
-        data_error(Detail::fixed("missing field"))
+    fn missing_field(field: &'static str) -> Self {
+        data_error(Detail::declared("missing field", field))
     }
 
-    fn duplicate_field(_: &'static str) -> Self {
-        data_error(Detail::fixed("duplicate field"))
+    fn duplicate_field(field: &'static str) -> Self {
+        data_error(Detail::declared("duplicate field", field))
     }
 }
 

@@ -591,3 +591,25 @@ impl<'de> serde::Deserialize<'de> for Refuse {
         Err(serde::de::Error::custom("secret-text"))
     }
 }
+
+#[test]
+fn declared_field_names_appear_in_display() {
+    #[derive(serde::Deserialize, Debug)]
+    #[expect(dead_code, reason = "only the error matters")]
+    struct Envelope {
+        auth: u8,
+    }
+    let error = rs_json::from_str::<Envelope>(r#"{"other": "secret-value"}"#).unwrap_err();
+    assert_eq!(error.detail(), Some("missing field"));
+    let text = error.to_string();
+    assert!(text.contains("missing field `auth`"), "{text}");
+    assert!(
+        !text.contains("secret") && !text.contains("other"),
+        "{text}"
+    );
+    let error = rs_json::from_str::<Envelope>(r#"{"auth": 1, "auth": 2}"#).unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate field `auth`"),
+        "{error}"
+    );
+}

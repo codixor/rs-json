@@ -9,10 +9,11 @@ use std::io::Write;
 /// Upper bound on the character count of a diagnostic detail.
 pub const MAX_DETAIL_CHARS: usize = 256;
 
-/// A diagnostic assembled exclusively from the codec's fixed labels.
+/// A diagnostic assembled exclusively from the codec's fixed labels, plus,
+/// for a missing or duplicate field, the field name the type declares.
 /// Its `Debug` representation indicates only whether a detail is present.
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct Detail(Option<Cow<'static, str>>);
+pub struct Detail(Option<Cow<'static, str>>, Option<&'static str>);
 
 const NUMBER_RANGE: &str = "number out of range";
 const EXPECTATIONS: &[&str] = &[
@@ -48,7 +49,7 @@ fn lookup(message: &str, labels: &[&'static str]) -> Option<&'static str> {
 
 impl Detail {
     /// No detail.
-    pub const NONE: Self = Self(None);
+    pub const NONE: Self = Self(None, None);
 
     /// The diagnostic labels, if any.
     pub fn as_str(&self) -> Option<&str> {
@@ -61,7 +62,18 @@ impl Detail {
 
     /// A fixed label.
     pub(crate) fn fixed(label: &'static str) -> Self {
-        Self(Some(Cow::Borrowed(label)))
+        Self(Some(Cow::Borrowed(label)), None)
+    }
+
+    /// A fixed label naming a field the type itself declares (never one
+    /// read from the input).
+    pub(crate) fn declared(label: &'static str, field: &'static str) -> Self {
+        Self(Some(Cow::Borrowed(label)), Some(field))
+    }
+
+    /// The declared field name a missing- or duplicate-field error names.
+    pub fn field(&self) -> Option<&'static str> {
+        self.1
     }
 
     /// `invalid type: <kind>[, expected <label>]`. Only the kind of the
@@ -75,10 +87,13 @@ impl Detail {
         let mut scratch = [0; MAX_DETAIL_CHARS];
         let label = bounded(&mut scratch, format_args!("{expected}"))
             .and_then(|text| lookup(text, EXPECTATIONS));
-        Self(Some(Cow::Owned(match label {
-            Some(label) => format!("{prefix}{kind}, expected {label}"),
-            None => format!("{prefix}{kind}"),
-        })))
+        Self(
+            Some(Cow::Owned(match label {
+                Some(label) => format!("{prefix}{kind}, expected {label}"),
+                None => format!("{prefix}{kind}"),
+            })),
+            None,
+        )
     }
 
     /// A custom message can only select one of the fixed labels.
@@ -97,7 +112,7 @@ impl Detail {
                     Some(label) => format!("{prefix}{kind}, expected {label}"),
                     None => format!("{prefix}{kind}"),
                 };
-                return Self(Some(Cow::Owned(detail)));
+                return Self(Some(Cow::Owned(detail)), None);
             }
         }
         if message == NUMBER_RANGE {
